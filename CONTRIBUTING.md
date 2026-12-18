@@ -13,3 +13,5 @@ A pull request runs the fast Linux set (schema checks, `rust` on Linux, brand on
 Windows and macOS run on every push to `main`, and on a pull request that carries the **`full-ci`** label
 (sidebar, Labels, `full-ci`; or `gh pr edit <n> --add-label full-ci`). Use it for changes to paths, files, processes or anything platform specific.
 A new push cancels the older run of the same PR; runs on `main` are never cancelled.
+
+macOS is off by default (the hosted macOS queue is slow). Run it by hand (Actions, Run workflow) or label a PR `macos-ci`.
