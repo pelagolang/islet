@@ -1,0 +1,27 @@
+---
+title: Islet
+description: The package manager for Pelago. A shared store, a lock file, signed packages and a transparency log.
+---
+
+Islet is the package manager for [Pelago](https://pelagolang.github.io/). The command is `islet`.
+
+Pelago builds whole programs and has no general-purpose linker, so a package is **source code** that the compiler reads next to yours. Islet's job is to fetch that source, check it, keep one copy of it on disk, and tell the compiler where it is. `pelago` never runs Islet: Islet writes a small map file, and `pelago check`, `run` and `build` read it.
+
+Islet is young. It works from a folder today, and a public registry does not exist yet. [What is built](./status.md) lists exactly which parts are real and which are planned.
+
+## Ideas
+
+- **One global store.** Every package version is stored once, named by its BLAKE3 hash, and projects link into it. See [The store](./concepts/store.md).
+- **Two manifests, one owner per key.** `islet.yaml` describes your package and what it depends on. `pelago.yaml` stays the compiler's file. See [Manifests](./concepts/manifests.md).
+- **Majors live in the import path.** `json` and `json/v2` are different packages that can sit in one build. See [Versions and resolution](./concepts/resolution.md).
+- **A committed lock.** `islet.lock` records what was resolved, with every package's hash and publisher. See [The lock file](./concepts/lock.md).
+- **Signed from the start.** Ed25519 signatures over a package's tree hash, with the signer pinned in the lock. See [Signing and trust](./concepts/signing.md).
+- **No build scripts.** Nothing runs when you install a package. See [Safety model](./concepts/safety.md).
+
+## Where to go next
+
+- New here: [Install](./getting-started/install.md), then [Quick start](./getting-started/quick-start.md).
+- Looking something up: the [command reference](./reference/cli.md), or the file references for [`islet.yaml`](./reference/islet-yaml.md), [`monorepo.yaml`](./reference/monorepo-yaml.md) and [`islet.lock`](./reference/islet-lock.md).
+- Running a registry: [Registries](./concepts/registries.md).
+
+The source is at [github.com/pelagolang/islet](https://github.com/pelagolang/islet), licensed MIT OR Apache-2.0.

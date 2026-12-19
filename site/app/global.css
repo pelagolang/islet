@@ -1,0 +1,31 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+
+html {
+  scrollbar-gutter: stable;
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0px !important;
+  --removed-body-scroll-bar-size: 0px !important;
+}
+
+/* Islet brand (palette P2+P6): teal shell, gold, sunburn and green cubes, ink and sand. The light primary is a
+   slightly deeper teal than the logo's #0F9AA6 so link text stays readable on sand. */
+:root {
+  --color-fd-background: #fffaf0;
+  --color-fd-foreground: #0e3440;
+  --color-fd-primary: #0b7f8a;
+  --color-fd-primary-foreground: #ffffff;
+  --color-fd-ring: #0f9aa6;
+}
+.dark {
+  --color-fd-background: #08262d;
+  --color-fd-foreground: #fff1c9;
+  --color-fd-card: #0d333c;
+  --color-fd-popover: #0d333c;
+  --color-fd-primary: #4fd6d0;
+  --color-fd-primary-foreground: #08262d;
+  --color-fd-ring: #4fd6d0;
+}

@@ -7,7 +7,7 @@
 
 # Islet
 
-The package manager for [Pelago](https://github.com/pelagolang/pelago). The command is `islet`.
+The package manager for [Pelago](https://github.com/pelagolang/pelago). The command is `islet`. Documentation: <https://pelagolang.github.io/islet/>.
 
 Status: early, and usable from a folder. Built: the store, `islet.yaml` / `monorepo.yaml` / `islet.lock`, minimal version
 selection, `islet add`, `remove`, `lock`, `install` and `tree`, Ed25519 signing with signer pins, and a registry with a
@@ -32,6 +32,7 @@ transparency log, served from a folder or over HTTP. Not built: a public registr
 
 - `schema/`: JSON Schemas for `islet.yaml` and `monorepo.yaml`. Published from the website repo to
   <https://pelagolang.github.io/schema/>; the tool embeds the same files.
+- `site/`: the documentation site (Fumadocs, static export), deployed to GitHub Pages by `.github/workflows/docs.yml`. Build it with `cd site && npm ci && npm run build`.
 - `brand/`: logo, icons, file icons and social images, with the script that builds them.
 
 ## License
