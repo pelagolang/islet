@@ -19,10 +19,10 @@ This page is the one place that says what is real. Anywhere else, a feature with
 | Dependencies | `islet add`, `remove`, `lock`, `install`, `tree`, with comment-preserving edits to `islet.yaml`. |
 | Signing | Ed25519 keys (OS key store or key file), `sign`, `verify`, signer pins, `trust`, signed `rotate`. |
 | Registry | A folder of static files with a transparency log, signed tree heads and witness cosignatures. Run with `islet registry ...`, served over HTTP from your machine. Clients check inclusion and consistency proofs. |
+| C sources | `install` builds a package's `c.sources` into a shared library. Needs a compiler with `--lib-path`. |
 | Release control | `registry yank` and `registry revoke`, honoured by clients. |
 
 ## Planned
 
-- Building the C sources listed in `islet.yaml`. The compiler first needs a way to be told where a built library is.
 - A public registry. Hosting is undecided; until it exists, packages come from a folder or a registry you run yourself.
 - A first tagged release of `islet`. The release workflow is ready (see [Install](./getting-started/install.md)).
