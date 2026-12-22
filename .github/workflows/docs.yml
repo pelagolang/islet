@@ -5,9 +5,9 @@ name: docs
 on:
   push:
     branches: [main]
-    paths: ["site/**", "brand/**", "schema/**", ".github/workflows/docs.yml"]
+    paths: ["site/**", "brand/**", "schema/**", "tools/install/**", ".github/workflows/docs.yml"]
   pull_request:
-    paths: ["site/**", "brand/**", "schema/**", ".github/workflows/docs.yml"]
+    paths: ["site/**", "brand/**", "schema/**", "tools/install/**", ".github/workflows/docs.yml"]
   workflow_dispatch:
 
 permissions:
@@ -31,6 +31,8 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: site/package-lock.json
+      # The install scripts are served beside the docs, from their one copy in tools/install.
+      - run: cp tools/install/install.sh tools/install/install.ps1 site/public/
       - name: Build and check links
         working-directory: site
         run: |

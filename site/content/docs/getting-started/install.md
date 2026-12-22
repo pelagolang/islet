@@ -3,7 +3,23 @@ title: Install
 description: Download a release, or build Islet from source.
 ---
 
-Tagged releases on [GitHub](https://github.com/pelagolang/islet/releases) carry binaries for Linux, Windows and macOS on x86-64 and ARM64, with a `SHA256SUMS` file. Unpack the archive and put `islet` on your `PATH`. The Windows binaries are not Authenticode-signed. **No version has been tagged yet**, so until the first one, build from source.
+A script downloads the build for your system, checks its SHA-256 sum and puts `islet` in a folder of your own. **No version has been tagged yet**, so use the nightly build.
+
+Windows (PowerShell):
+
+```powershell
+& ([scriptblock]::Create((irm https://pelagolang.github.io/islet/install.ps1))) -Channel nightly
+```
+
+Linux and macOS:
+
+```sh
+curl -fsSL https://pelagolang.github.io/islet/install.sh | sh -s -- --channel nightly
+```
+
+The script also checks the Ed25519 signature when the build has one and OpenSSL 3 is installed. If it cannot, it stops; `-AllowUnsigned` (`--allow-unsigned`) goes on with the checksum only.
+
+The archives are on [GitHub](https://github.com/pelagolang/islet/releases) too, for Linux, Windows and macOS on x86-64 and ARM64. The Windows binaries are not Authenticode-signed.
 
 ## Build from source
 

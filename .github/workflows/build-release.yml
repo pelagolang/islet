@@ -1,0 +1,72 @@
+# Builds the six release archives. Called by release.yml (tags and test runs) and nightly.yml.
+name: build-release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "The version the binary reports"
+        required: true
+        type: string
+      ref:
+        description: "The commit to build"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux binaries are static (musl), so they run on any distribution.
+          - { target: x86_64-linux, os: ubuntu-latest, rust: x86_64-unknown-linux-musl, musl: true }
+          - { target: aarch64-linux, os: ubuntu-24.04-arm, rust: aarch64-unknown-linux-musl, musl: true }
+          - { target: x86_64-macos, os: macos-latest, rust: x86_64-apple-darwin }
+          - { target: aarch64-macos, os: macos-latest, rust: aarch64-apple-darwin }
+          - { target: x86_64-windows, os: windows-latest, rust: x86_64-pc-windows-msvc }
+          - { target: aarch64-windows, os: windows-11-arm, rust: aarch64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust }}
+      - name: Install musl tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        shell: bash
+        env:
+          ISLET_BUILD_VERSION: ${{ inputs.version }}
+        run: |
+          export ISLET_BUILD_COMMIT="$(git rev-parse --short=7 HEAD)"
+          export ISLET_BUILD_DATE="$(git show -s --format=%cs HEAD)"
+          case "${{ matrix.target }}" in
+            *windows) export RUSTFLAGS="-C target-feature=+crt-static" ;;
+          esac
+          cargo build --release --locked --target ${{ matrix.rust }}
+      - name: Smoke test
+        shell: bash
+        run: |
+          # The x86-64 macOS binary runs on the Apple silicon runner through Rosetta.
+          out="$(target/${{ matrix.rust }}/release/islet --version)"
+          echo "$out"
+          case "$out" in "islet ${{ inputs.version }}"*) ;; *) echo "wrong version"; exit 1 ;; esac
+      - name: Package
+        shell: bash
+        run: |
+          exe=target/${{ matrix.rust }}/release/islet
+          case "${{ matrix.target }}" in *windows) exe="$exe.exe" ;; esac
+          python3 tools/release/release.py package --binary "$exe" --target ${{ matrix.target }} --version "${{ inputs.version }}" --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error

@@ -26,4 +26,4 @@ This page is the one place that says what is real. Anywhere else, a feature with
 ## Planned
 
 - A public registry. Hosting is undecided; until it exists, packages come from a folder or a registry you run yourself.
-- A first tagged release of `islet`. The release workflow is ready (see [Install](./getting-started/install.md)).
+- A first tagged release of `islet`. Nightly builds are published (see [Install](./getting-started/install.md)).
