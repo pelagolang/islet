@@ -18,6 +18,7 @@ mod store;
 mod tlog;
 mod trust;
 mod update;
+mod workspace;
 mod yaml;
 
 use std::path::{Path, PathBuf};
@@ -65,6 +66,11 @@ usage:
   islet registry add <dir> --log-key <id> [--witness <id>]... [--need <n>]
                                    trust this registry on this machine: its log key and witnesses
   islet registry check <dir>       check the registry's head and log as a client would
+  islet run <check|test|build> <dir> [<member>...] [--force]
+                                   do a task for every member, skipping what is already known to pass
+                                   (--force: run it all again)
+  islet affected <dir> --base <git revision>
+                                   the members a change since that revision can affect
   islet add <dir> <name>[/vN][@<version>] [--from-monorepo] [--index <dir>]
                                    add or change a dependency in <dir>/islet.yaml (the newest in --index when no version)
   islet remove <dir> <name>[/vN]   remove a dependency from <dir>/islet.yaml
@@ -75,7 +81,7 @@ usage:
                                    sign a package folder; kept in the store's sigs/ unless --out
   islet verify <dir> [--sig <file>] [--signer <id>]
                                    check the signatures for a package folder
-  islet install <dir> [--index <dir>] [--registry <dir-or-address>] [--target <name>]
+  islet install <dir> [--index <dir>] [--registry <dir-or-address>] [--target <name>] [--no-check]
                                    store and link every locked package under deps/, write deps/map.yaml
                                    (--target: what you build for; default: this system)
   islet update <dir> [<name>[/vN]] [--index <dir>] [--registry <dir-or-address>] [--dry-run] [--breaking]
@@ -566,6 +572,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         ["install", dir, rest @ ..] => {
+            let mut check = true;
             let mut index: Option<String> = std::env::var("ISLET_INDEX").ok();
             let mut registry_loc: Option<String> = None;
             let mut target = std::env::consts::OS.to_string();
@@ -573,6 +580,7 @@ fn run(args: &[String]) -> Result<(), String> {
             while let Some(a) = it.next() {
                 match *a {
                     "--target" => target = it.next().ok_or("--target needs a name")?.to_string(),
+                    "--no-check" => check = false,
                     "--index" => {
                         index = Some(it.next().ok_or("--index needs a folder")?.to_string())
                     }
@@ -635,6 +643,45 @@ fn run(args: &[String]) -> Result<(), String> {
                 r.linked,
                 Path::new(dir).join("deps").display()
             );
+            // One version for the whole workspace has to work for every member: have the compiler confirm it.
+            if check && project.join("monorepo.yaml").is_file() && target == std::env::consts::OS {
+                let found = std::process::Command::new(update::pelago())
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if !found {
+                    println!("note: pelago was not found, so the members were not checked against these versions");
+                } else {
+                    let failed = run_tasks(dir, workspace::Task::Check, &[], false)?;
+                    if !failed.is_empty() {
+                        return Err(format!(
+                            "{} do not build with the versions installed: lower the shared version in monorepo.yaml, or add an `exception` with a reason",
+                            failed.join(", ")
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        ["run", task, dir, rest @ ..] => {
+            let task = workspace::Task::parse(task).ok_or(USAGE)?;
+            let force = rest.contains(&"--force");
+            let only: Vec<&str> = rest.iter().filter(|a| **a != "--force").copied().collect();
+            let failed = run_tasks(dir, task, &only, force)?;
+            if failed.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("{} failed for {}", task.name(), failed.join(", ")))
+            }
+        }
+        ["affected", dir, "--base", rev] => {
+            let (check, test) = workspace::affected(Path::new(dir), rev)?;
+            for m in check {
+                println!("check {m}");
+            }
+            for m in test {
+                println!("test {m}");
+            }
             Ok(())
         }
         ["regen", dir, rest @ ..] => {
@@ -954,6 +1001,38 @@ fn search_command(rest: &[&str]) -> Result<(), String> {
         println!("{key} {version}");
     }
     Ok(())
+}
+
+/// `islet run`, with the workspace's shared cache if it names one.
+fn run_tasks(
+    dir: &str,
+    task: workspace::Task,
+    only: &[&str],
+    force: bool,
+) -> Result<Vec<String>, String> {
+    let store = open_store(dir)?;
+    let file = Path::new(dir).join("monorepo.yaml");
+    let mut remote = None;
+    if file.is_file() {
+        let shown = file.display().to_string();
+        let src = std::fs::read_to_string(&file).map_err(|e| format!("{shown}: {e}"))?;
+        let root = manifest::parse_monorepo(&shown, &src).map_err(|d| d.to_string())?;
+        if let Some(location) = root.remote_cache {
+            let secret = match std::env::var("ISLET_CACHE_KEY") {
+                Ok(id) => Some(registry::secret(store.root(), &id)?),
+                Err(_) => None,
+            };
+            remote = Some(workspace::Remote::open(&location, secret)?);
+        }
+    }
+    workspace::run(
+        Path::new(dir),
+        task,
+        only,
+        force,
+        store.root(),
+        remote.as_ref(),
+    )
 }
 
 fn open_store(near: &str) -> Result<Store, String> {
