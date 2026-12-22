@@ -1,0 +1,25 @@
+name: gate-build
+on:
+  workflow_call:
+    inputs:
+      github_fails:
+        type: boolean
+        required: true
+jobs:
+  mac:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    outputs:
+      started: ${{ steps.start.outputs.started }}
+    steps:
+      # Stands in for a job GitHub never ran: it ends cancelled and sets no output.
+      - if: inputs.github_fails
+        run: sleep 180
+      - id: start
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+  mac-fallback:
+    needs: mac
+    if: ${{ !cancelled() && needs.mac.outputs.started != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo fallback

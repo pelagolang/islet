@@ -1,0 +1,46 @@
+name: gate-test
+on:
+  push:
+    branches: [claude/ci/gate-test]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.d.outputs.build }}
+    steps:
+      - id: d
+        run: echo "build=true" >> "$GITHUB_OUTPUT"
+  build-github:
+    needs: plan
+    uses: ./.github/workflows/gate-build.yml
+    with:
+      github_fails: false
+  publish-github:
+    needs: [plan, build-github]
+    if: ${{ !cancelled() && needs.plan.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo publish
+  install-github:
+    needs: [plan, publish-github]
+    if: ${{ !cancelled() && needs.publish-github.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo install
+  build-fallback:
+    needs: plan
+    uses: ./.github/workflows/gate-build.yml
+    with:
+      github_fails: true
+  publish-fallback:
+    needs: [plan, build-fallback]
+    if: ${{ !cancelled() && needs.plan.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo publish
+  install-fallback:
+    needs: [plan, publish-fallback]
+    if: ${{ !cancelled() && needs.publish-fallback.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo install
