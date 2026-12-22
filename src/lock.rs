@@ -34,11 +34,14 @@
 
 use crate::manifest::{is_dep_key, Version};
 use crate::yaml::{self, Diag, Node, PErr, Table, Val};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     Version {
         version: Version,
+        /// The package's own key, when the member imports it under another name.
+        package: Option<String>,
         /// `from: monorepo`: the requirement came from the shared table.
         from_monorepo: bool,
         target: Option<String>,
@@ -69,8 +72,14 @@ pub struct Locked {
     pub hash: String,
     /// The pinned publisher, `key:<64 hex>`; `None` for a package that is not signed.
     pub signer: Option<String>,
+    /// The repository it comes from; `None` for a package from an index or registry.
+    pub git: Option<String>,
     /// `name@version` of other packages in the lock.
     pub dependencies: Vec<String>,
+    /// Entries of `dependencies` imported under another name, and that name.
+    pub aliases: BTreeMap<String, String>,
+    /// Entries of `dependencies` wanted on one target only, and that target.
+    pub targets: BTreeMap<String, String>,
 }
 
 impl Locked {
@@ -122,6 +131,7 @@ impl Lock {
                         }
                         Source::Version {
                             version,
+                            package: None,
                             from_monorepo: false,
                             target: None,
                             exception: false,
@@ -131,6 +141,7 @@ impl Lock {
                         )),
                         Source::Version {
                             version,
+                            package,
                             from_monorepo,
                             target,
                             exception,
@@ -139,6 +150,9 @@ impl Lock {
                                 "    {key}:\n      version: {}\n",
                                 yaml::string(&version.to_string())
                             ));
+                            if let Some(p) = package {
+                                out.push_str(&format!("      package: {}\n", yaml::string(p)));
+                            }
                             if *from_monorepo {
                                 out.push_str("      from: monorepo\n");
                             }
@@ -166,12 +180,27 @@ impl Lock {
                 if let Some(signer) = &p.signer {
                     out.push_str(&format!("    signer: {}\n", yaml::quoted(signer)));
                 }
+                if let Some(git) = &p.git {
+                    out.push_str(&format!("    git: {}\n", yaml::quoted(git)));
+                }
                 if !p.dependencies.is_empty() {
                     let mut d = p.dependencies.clone();
                     d.sort();
                     out.push_str("    needs:\n");
                     for x in d {
                         out.push_str(&format!("      - {}\n", yaml::string(&x)));
+                    }
+                }
+                for (section, map) in [("as", &p.aliases), ("only", &p.targets)] {
+                    if !map.is_empty() {
+                        out.push_str(&format!("    {section}:\n"));
+                        for (k, v) in map {
+                            out.push_str(&format!(
+                                "      {}: {}\n",
+                                yaml::string(k),
+                                yaml::string(v)
+                            ));
+                        }
                     }
                 }
             }
@@ -272,6 +301,7 @@ pub fn parse_lock(file: &str, src: &str) -> Result<Lock, Diag> {
                     let source = match &d.node.v {
                         Val::Str(_) => Source::Version {
                             version: version(&d.node, "a version")?,
+                            package: None,
                             from_monorepo: false,
                             target: None,
                             exception: false,
@@ -279,7 +309,7 @@ pub fn parse_lock(file: &str, src: &str) -> Result<Lock, Diag> {
                         Val::Table(t) => {
                             only(
                                 t,
-                                &["version", "from", "target", "exception", "path"],
+                                &["version", "package", "from", "target", "exception", "path"],
                                 "a member entry",
                             )?;
                             if let Some(p) = t.get("path") {
@@ -318,6 +348,10 @@ pub fn parse_lock(file: &str, src: &str) -> Result<Lock, Diag> {
                                 };
                                 Source::Version {
                                     version: version(vn, "`version`")?,
+                                    package: t
+                                        .get("package")
+                                        .map(|n| string(n, "`package`"))
+                                        .transpose()?,
                                     from_monorepo,
                                     target: t
                                         .get("target")
@@ -356,7 +390,11 @@ pub fn parse_lock(file: &str, src: &str) -> Result<Lock, Diag> {
                 }
                 let ver = Version::parse(vs).ok_or_else(bad_key)?;
                 let t = mapping(&e.node, &format!("`{}`", e.key))?;
-                only(t, &["hash", "signer", "needs"], "a package")?;
+                only(
+                    t,
+                    &["hash", "signer", "git", "needs", "as", "only"],
+                    "a package",
+                )?;
                 let hn = t
                     .get("hash")
                     .ok_or_else(|| PErr::new(e.node.at, format!("`{}` needs `hash`", e.key)))?;
@@ -394,7 +432,26 @@ pub fn parse_lock(file: &str, src: &str) -> Result<Lock, Diag> {
                         _ => return Err(PErr::new(dn.at, "`needs` must be a list")),
                     }
                 }
+                let section = |key: &str| -> R<BTreeMap<String, String>> {
+                    let mut out = BTreeMap::new();
+                    if let Some(n) = t.get(key) {
+                        for e in &mapping(n, &format!("`{key}`"))?.entries {
+                            if !dependencies.contains(&e.key) {
+                                return Err(PErr::new(
+                                    e.key_at,
+                                    format!("`{}` is not listed in `needs`", e.key),
+                                ));
+                            }
+                            out.insert(e.key.clone(), string(&e.node, "an entry")?);
+                        }
+                    }
+                    Ok(out)
+                };
+                let (aliases, targets) = (section("as")?, section("only")?);
                 lock.packages.push(Locked {
+                    git: t.get("git").map(|n| string(n, "`git`")).transpose()?,
+                    aliases,
+                    targets,
                     name: name.to_string(),
                     version: ver,
                     hash,
@@ -503,13 +560,17 @@ mod tests {
             version: v(ver),
             hash: h.to_string().repeat(64),
             signer: None,
+            git: None,
             dependencies: deps.iter().map(|s| s.to_string()).collect(),
+            aliases: BTreeMap::new(),
+            targets: BTreeMap::new(),
         }
     }
 
     fn ver(version: &str) -> Source {
         Source::Version {
             version: v(version),
+            package: None,
             from_monorepo: false,
             target: None,
             exception: false,
@@ -539,6 +600,7 @@ mod tests {
                             "uart",
                             Source::Version {
                                 version: v("0.3.0"),
+                                package: None,
                                 from_monorepo: true,
                                 target: Some("avr-atmega328p".into()),
                                 exception: false,
@@ -554,6 +616,7 @@ mod tests {
                             "json",
                             Source::Version {
                                 version: v("1.2.0"),
+                                package: None,
                                 from_monorepo: false,
                                 target: None,
                                 exception: true,

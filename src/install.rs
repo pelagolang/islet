@@ -5,11 +5,13 @@
 //! find source. `deps/` is a cache of the lock: it holds nothing that the lock and
 //! the store cannot recreate, and it has its own `.gitignore`.
 
+use crate::git;
 use crate::lock::{Lock, Locked, Source};
 use crate::resolve::DirIndex;
 use crate::store::Store;
 use crate::trust;
 use crate::yaml;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,8 +25,47 @@ fn pkg_id(p: &Locked) -> String {
     format!("{}@{}", p.name, p.version)
 }
 
-/// The text of `deps/map.yaml`: one import scope per package and per member, sorted.
-pub fn map_text(lock: &Lock) -> String {
+/// The packages a build for `target` reaches from the members, as `name@version`.
+pub fn wanted(lock: &Lock, target: &str) -> BTreeSet<String> {
+    let by_id: BTreeMap<String, &Locked> = lock.packages.iter().map(|p| (pkg_id(p), p)).collect();
+    let fits = |t: &Option<&String>| t.is_none_or(|t| t == target);
+    let mut todo: Vec<String> = Vec::new();
+    for m in &lock.members {
+        for d in &m.deps {
+            if let Source::Version {
+                version,
+                package,
+                target: t,
+                ..
+            } = &d.source
+            {
+                if fits(&t.as_ref()) {
+                    todo.push(format!("{}@{version}", package.as_ref().unwrap_or(&d.key)));
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    while let Some(id) = todo.pop() {
+        if let Some(p) = by_id.get(&id) {
+            if out.insert(id) {
+                todo.extend(
+                    p.dependencies
+                        .iter()
+                        .filter(|n| fits(&p.targets.get(*n)))
+                        .cloned(),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// The text of `deps/map.yaml` for a build for `target`: one import scope per package and per member, sorted.
+/// Every locked package is listed, so the compiler can tell the map matches the lock; an import meant for
+/// another target is left out.
+pub fn map_text(lock: &Lock, target: &str) -> String {
+    let fits = |t: Option<&String>| t.is_none_or(|t| t == target);
     let mut out = String::from(
         "# deps/map.yaml: written by islet, read by pelago, do not edit.\nformat: 1\n",
     );
@@ -39,13 +80,17 @@ pub fn map_text(lock: &Lock) -> String {
                 yaml::string(&id),
                 yaml::string(&id)
             ));
-            if !p.dependencies.is_empty() {
+            let mut ns: Vec<(&str, &str)> = p
+                .dependencies
+                .iter()
+                .filter(|n| fits(p.targets.get(*n)))
+                .map(|n| {
+                    let own = n.rsplit_once('@').map_or(n.as_str(), |x| x.0);
+                    (p.aliases.get(n).map_or(own, String::as_str), n.as_str())
+                })
+                .collect();
+            if !ns.is_empty() {
                 out.push_str("    imports:\n");
-                let mut ns: Vec<(&str, &str)> = p
-                    .dependencies
-                    .iter()
-                    .map(|n| (n.rsplit_once('@').map_or(n.as_str(), |x| x.0), n.as_str()))
-                    .collect();
                 ns.sort();
                 for (key, id) in ns {
                     out.push_str(&format!(
@@ -62,17 +107,26 @@ pub fn map_text(lock: &Lock) -> String {
         let mut ms: Vec<_> = lock.members.iter().collect();
         ms.sort_by(|a, b| a.path.cmp(&b.path));
         for m in ms {
-            if m.deps.is_empty() {
+            let mut ds: Vec<_> = m
+                .deps
+                .iter()
+                .filter(|d| match &d.source {
+                    Source::Version { target: t, .. } => fits(t.as_ref()),
+                    Source::Path(_) => true,
+                })
+                .collect();
+            if ds.is_empty() {
                 out.push_str(&format!("  {}: {{}}\n", yaml::string(&m.path)));
                 continue;
             }
             out.push_str(&format!("  {}:\n    imports:\n", yaml::string(&m.path)));
-            let mut ds: Vec<_> = m.deps.iter().collect();
             ds.sort_by(|a, b| a.key.cmp(&b.key));
             for d in ds {
                 let target = match &d.source {
                     Source::Path(p) => format!("member:{p}"),
-                    Source::Version { version, .. } => format!("{}@{version}", d.key),
+                    Source::Version {
+                        version, package, ..
+                    } => format!("{}@{version}", package.as_ref().unwrap_or(&d.key)),
                 };
                 out.push_str(&format!(
                     "      {}: {}\n",
@@ -126,48 +180,71 @@ fn check_signer(p: &Locked, id: &str, idx: &DirIndex, store: &Store) -> Result<(
     }
 }
 
+/// Remove a link. Only ever a link here, never a real folder with contents.
+fn unlink(dest: &Path) -> Result<(), String> {
+    fs::remove_file(dest)
+        .or_else(|_| fs::remove_dir(dest))
+        .map_err(|e| format!("{}: {e}", dest.display()))
+}
+
 /// Put every locked package in the store, link it under `deps/`, and write the map.
 pub fn install(
     project: &Path,
     lock: &Lock,
     idx: &DirIndex,
     store: &Store,
+    target: &str,
 ) -> Result<Report, String> {
     let deps = project.join("deps");
     let mut report = Report {
         stored: 0,
         linked: 0,
     };
+    let want = wanted(lock, target);
     for p in &lock.packages {
         let id = pkg_id(p);
-        let src = idx.dir_of(&p.name, &p.version);
-        if !src.is_dir() {
-            return Err(format!("{id}: not found in {}", idx.root.display()));
+        let dest: PathBuf = deps.join(&id);
+        if !want.contains(&id) {
+            // Left by an install for another target.
+            if fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink())
+                || fs::read_link(&dest).is_ok()
+            {
+                unlink(&dest)?;
+            }
+            continue;
         }
-        let had = store.contains(&p.hash);
-        let got = store.put(&src).map_err(|e| format!("{id}: {e}"))?;
-        if got != p.hash {
-            return Err(format!(
-                "{id}: the files in {} hash to {got}, but islet.lock says {}",
-                src.display(),
-                p.hash
-            ));
-        }
-        if !had {
-            report.stored += 1;
+        // A tree already in the store needs nothing from where it came from.
+        if !(p.git.is_some() && store.contains(&p.hash)) {
+            let (src, from) = match &p.git {
+                Some(url) => (git::fetch(store.root(), url, &p.version)?, url.clone()),
+                None => (
+                    idx.dir_of(&p.name, &p.version),
+                    idx.root.display().to_string(),
+                ),
+            };
+            if !src.is_dir() {
+                return Err(format!("{id}: not found in {from}"));
+            }
+            let had = store.contains(&p.hash);
+            let got = store.put(&src).map_err(|e| format!("{id}: {e}"))?;
+            if got != p.hash {
+                return Err(format!(
+                    "{id}: the files from {from} hash to {got}, but islet.lock says {}",
+                    p.hash
+                ));
+            }
+            if !had {
+                report.stored += 1;
+            }
         }
         check_signer(p, &id, idx, store)?;
-        let dest: PathBuf = deps.join(&id);
-        let target = fs::canonicalize(store.path_of(&p.hash).map_err(|e| e.to_string())?)
+        let tree = fs::canonicalize(store.path_of(&p.hash).map_err(|e| e.to_string())?)
             .map_err(|e| format!("{id}: {e}"))?;
-        if is_link_to(&dest, &target) {
+        if is_link_to(&dest, &tree) {
             continue;
         }
         if fs::symlink_metadata(&dest).is_ok() {
-            // Only ever remove a link here, never a real folder.
-            fs::remove_file(&dest)
-                .or_else(|_| fs::remove_dir(&dest))
-                .map_err(|e| format!("{}: {e}", dest.display()))?;
+            unlink(&dest)?;
         }
         store
             .link(&p.hash, &dest)
@@ -178,7 +255,7 @@ pub fn install(
     let ig = deps.join(".gitignore");
     fs::write(&ig, "*\n").map_err(|e| format!("{}: {e}", ig.display()))?;
     let map = deps.join("map.yaml");
-    fs::write(&map, map_text(lock)).map_err(|e| format!("{}: {e}", map.display()))?;
+    fs::write(&map, map_text(lock, target)).map_err(|e| format!("{}: {e}", map.display()))?;
     Ok(report)
 }
 
@@ -190,7 +267,7 @@ mod tests {
     #[test]
     fn the_map_for_the_example_lock_reads_back_and_matches_the_proposal() {
         let l = parse_lock("x", include_str!("../examples/islet.lock")).unwrap();
-        let t = map_text(&l);
+        let t = map_text(&l, "linux");
         assert!(yaml::parse(&t).is_ok(), "{t}");
         assert!(t.contains("  json/v2@2.0.1:\n    dir: json/v2@2.0.1\n    imports:\n      units: units@0.2.4\n"), "{t}");
         assert!(t.contains("      core: member:libs/core\n"), "{t}");
@@ -249,7 +326,7 @@ mod tests {
         )
         .unwrap();
         let store = Store::at(base.join("store"));
-        let r = install(&proj, &lock, &idx, &store).unwrap();
+        let r = install(&proj, &lock, &idx, &store, "linux").unwrap();
         assert_eq!((r.stored, r.linked), (2, 2));
         assert!(proj.join("deps/json@1.5.0/a.pel").is_file());
         assert_eq!(
@@ -263,11 +340,11 @@ mod tests {
             fs::read_to_string(proj.join("deps/.gitignore")).unwrap(),
             "*\n"
         );
-        let again = install(&proj, &lock, &idx, &store).unwrap();
+        let again = install(&proj, &lock, &idx, &store, "linux").unwrap();
         assert_eq!((again.stored, again.linked), (0, 0));
         // A package that changed since it was locked is refused.
         fs::write(base.join("idx/units/0.2.4/a.pel"), "changed").unwrap();
-        let e = install(&proj, &lock, &idx, &store).unwrap_err();
+        let e = install(&proj, &lock, &idx, &store, "linux").unwrap_err();
         assert!(e.contains("islet.lock says"), "{e}");
     }
 
@@ -298,14 +375,30 @@ mod tests {
                 version: crate::manifest::Version::parse("0.2.4").unwrap(),
                 hash: tree.clone(),
                 signer: Some(signer.clone()),
+                git: None,
                 dependencies: vec![],
+                aliases: Default::default(),
+                targets: Default::default(),
+            }],
+            members: vec![crate::lock::Member {
+                path: ".".into(),
+                deps: vec![crate::lock::MemberDep {
+                    key: "units".into(),
+                    source: Source::Version {
+                        version: crate::manifest::Version::parse("0.2.4").unwrap(),
+                        package: None,
+                        from_monorepo: false,
+                        target: None,
+                        exception: false,
+                    },
+                }],
             }],
             ..Lock::default()
         };
         let store = Store::at(base.join("store"));
         let proj = base.join("proj");
         fs::create_dir_all(&proj).unwrap();
-        let e = install(&proj, &lock, &idx, &store).unwrap_err();
+        let e = install(&proj, &lock, &idx, &store, "linux").unwrap_err();
         assert!(e.contains("no valid signature"), "{e}");
         // A signature by some other key does not satisfy the pin.
         let other = sign::Sig::make(&sign::generate().unwrap(), "units", "0.2.4", &tree).unwrap();
@@ -316,13 +409,13 @@ mod tests {
             other.to_text(),
         )
         .unwrap();
-        assert!(install(&proj, &lock, &idx, &store).is_err());
+        assert!(install(&proj, &lock, &idx, &store, "linux").is_err());
         // The pinned key's does.
         let good = sign::Sig::make(&secret, "units", "0.2.4", &tree).unwrap();
         fs::write(sigs.join(trust::sig_file_name(&signer)), good.to_text()).unwrap();
-        install(&proj, &lock, &idx, &store).unwrap();
+        install(&proj, &lock, &idx, &store, "linux").unwrap();
         // Now the store alone proves it: the index's signatures can go.
         fs::remove_dir_all(&sigs).unwrap();
-        install(&proj, &lock, &idx, &store).unwrap();
+        install(&proj, &lock, &idx, &store, "linux").unwrap();
     }
 }

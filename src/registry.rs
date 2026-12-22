@@ -304,6 +304,14 @@ impl Registry {
                 ));
             }
         }
+        if m.dependencies
+            .iter()
+            .any(|d| matches!(&d.spec, crate::manifest::DepSpec::Req(r) if r.git.is_some()))
+        {
+            return Err(format!(
+                "{shown}: a published package cannot have `git` dependencies"
+            ));
+        }
         // A package is its manifest plus one blob per file, each named by its hash: no archive, nothing to unpack.
         for (_, bytes) in store::tree_files(package_dir).map_err(|e| e.to_string())? {
             let blob = self
@@ -974,7 +982,8 @@ impl Client {
         previous: Option<&Lock>,
     ) -> Result<Vec<String>, String> {
         let mut errors = Vec::new();
-        for p in &lock.packages {
+        // A git source is not the registry's to vouch for.
+        for p in lock.packages.iter().filter(|p| p.git.is_none()) {
             let id = format!("{}@{}", p.name, p.version);
             let version = p.version.to_string();
             let entry = match self.release_entry(head, &p.name, &version) {
@@ -1212,6 +1221,9 @@ mod tests {
                         version: Version::parse(v).unwrap(),
                         hash: self.tree_of(k, v),
                         signer: signer.clone(),
+                        git: None,
+                        aliases: Default::default(),
+                        targets: Default::default(),
                         dependencies: vec![],
                     })
                     .collect(),
@@ -1687,8 +1699,12 @@ mod tests {
             .unwrap();
         assert_eq!(entry.hash, e.tree_of("json", "1.5.0"));
         assert_eq!(
-            entry.deps,
-            vec![("units".to_string(), Version::parse("0.2.4").unwrap())]
+            entry
+                .deps
+                .iter()
+                .map(|d| (d.key.as_str(), d.version.to_string()))
+                .collect::<Vec<_>>(),
+            vec![("units", "0.2.4".to_string())]
         );
         // The signature came along, where `islet lock` looks for it.
         assert!(c

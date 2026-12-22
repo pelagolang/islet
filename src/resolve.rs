@@ -13,6 +13,7 @@
 //! Where packages come from is behind the [`Index`] trait. Stage 0 has one index, [`DirIndex`], a folder of
 //! plain package trees. A registry index comes later and plugs in at the same place.
 
+use crate::git;
 use crate::lock::{Lock, Locked, Member, MemberDep, Source};
 use crate::manifest::{self, DepSpec, Manifest, Monorepo, Version};
 use crate::store;
@@ -24,12 +25,67 @@ use std::path::{Path, PathBuf};
 pub struct Entry {
     /// Store address of the package's tree.
     pub hash: String,
-    /// Its own requirements: key and minimum version.
-    pub deps: Vec<(String, Version)>,
+    /// Its own requirements.
+    pub deps: Vec<Need>,
+}
+
+/// One requirement, as a manifest wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    /// The key the source imports it by.
+    pub alias: String,
+    /// The package's own key; differs from `alias` when the requirement names `package`.
+    pub key: String,
+    pub version: Version,
+    pub target: Option<String>,
+    pub git: Option<String>,
+}
+
+impl Need {
+    pub fn new(alias: &str, r: &manifest::Requirement) -> Result<Need, String> {
+        check_major(alias, &r.version).or_else(|e| match r.package {
+            // An alias without a major path stands for whatever major the version names.
+            Some(_) if split_key(alias).1.is_none() => Ok(()),
+            _ => Err(e),
+        })?;
+        let key = match &r.package {
+            None => alias.to_string(),
+            Some(p) if r.version.major >= 2 => format!("{p}/v{}", r.version.major),
+            Some(p) => p.clone(),
+        };
+        Ok(Need {
+            alias: alias.to_string(),
+            key,
+            version: r.version.clone(),
+            target: r.target.clone(),
+            git: r.git.clone(),
+        })
+    }
 }
 
 pub trait Index {
     fn entry(&self, key: &str, version: &Version) -> Result<Entry, String>;
+
+    /// A package that comes from a git repository instead of the index.
+    fn git_entry(&self, url: &str, _key: &str, _version: &Version) -> Result<Entry, String> {
+        Err(format!("{url}: git sources are not available here"))
+    }
+}
+
+/// An index, with git sources fetched into a cache below the store.
+pub struct WithGit<'a> {
+    pub index: &'a dyn Index,
+    pub store_root: &'a Path,
+}
+
+impl Index for WithGit<'_> {
+    fn entry(&self, key: &str, version: &Version) -> Result<Entry, String> {
+        self.index.entry(key, version)
+    }
+
+    fn git_entry(&self, url: &str, key: &str, version: &Version) -> Result<Entry, String> {
+        read_tree(&git::fetch(self.store_root, url, version)?, key, version)
+    }
 }
 
 /// Split a key into its name and major path: `json/v2` is `("json", Some(2))`.
@@ -63,6 +119,8 @@ pub struct Selection {
     pub selected: BTreeMap<String, Version>,
     /// What the index said about each selected package.
     pub entries: BTreeMap<String, Entry>,
+    /// Where each key comes from: a git address, or `None` for the index.
+    pub sources: BTreeMap<String, Option<String>>,
 }
 
 fn node_name(key: &str, v: &Version) -> String {
@@ -70,29 +128,44 @@ fn node_name(key: &str, v: &Version) -> String {
 }
 
 /// Walk every `(key, version)` reachable from `roots` (also the versions that end up not selected, since their
-/// requirements count) and keep the highest version of each key.
-pub fn select(roots: &[(String, Version)], idx: &dyn Index) -> Result<Selection, String> {
+/// requirements count) and keep the highest version of each key. Every target's requirements are followed, so
+/// one lock serves them all.
+pub fn select(roots: &[Need], idx: &dyn Index) -> Result<Selection, String> {
     let mut seen: BTreeSet<(String, Version)> = BTreeSet::new();
-    let mut queue: VecDeque<(String, Version, String)> = VecDeque::new();
+    let mut queue: VecDeque<(Need, String)> = VecDeque::new();
     let mut all: BTreeMap<(String, Version), Entry> = BTreeMap::new();
-    for (k, v) in roots {
-        check_major(k, v)?;
-        queue.push_back((k.clone(), v.clone(), "the project".into()));
+    let mut sel = Selection::default();
+    for n in roots {
+        queue.push_back((n.clone(), "the project".into()));
     }
-    while let Some((k, v, why)) = queue.pop_front() {
+    while let Some((n, why)) = queue.pop_front() {
+        let (k, v) = (n.key.clone(), n.version.clone());
+        check_major(&k, &v)?;
+        let source = sel
+            .sources
+            .entry(k.clone())
+            .or_insert_with(|| n.git.clone());
+        if *source != n.git {
+            let shown = |s: &Option<String>| s.clone().unwrap_or_else(|| "the index".into());
+            return Err(format!(
+                "`{k}` is asked for from two places, {} and {} (needed by {why}); use one",
+                shown(source),
+                shown(&n.git)
+            ));
+        }
         if !seen.insert((k.clone(), v.clone())) {
             continue;
         }
-        let e = idx
-            .entry(&k, &v)
-            .map_err(|m| format!("{} (needed by {why}): {m}", node_name(&k, &v)))?;
-        for (dk, dv) in &e.deps {
-            check_major(dk, dv).map_err(|m| format!("{}: {m}", node_name(&k, &v)))?;
-            queue.push_back((dk.clone(), dv.clone(), node_name(&k, &v)));
+        let e = match &n.git {
+            Some(url) => idx.git_entry(url, &k, &v),
+            None => idx.entry(&k, &v),
+        }
+        .map_err(|m| format!("{} (needed by {why}): {m}", node_name(&k, &v)))?;
+        for d in &e.deps {
+            queue.push_back((d.clone(), node_name(&k, &v)));
         }
         all.insert((k, v), e);
     }
-    let mut sel = Selection::default();
     for (k, v) in all.keys() {
         let cur = sel.selected.entry(k.clone()).or_insert_with(|| v.clone());
         if v > cur {
@@ -118,17 +191,30 @@ fn locked_from(sel: &Selection, into: &mut BTreeMap<String, Locked>) -> Result<(
         let name = node_name(k, v);
         let e = &sel.entries[&name];
         let mut needs: Vec<String> = Vec::new();
-        for (dk, _) in &e.deps {
-            needs.push(node_name(dk, &sel.selected[dk]));
+        let (mut aliases, mut targets) = (BTreeMap::new(), BTreeMap::new());
+        for d in &e.deps {
+            let id = node_name(&d.key, &sel.selected[&d.key]);
+            if needs.contains(&id) {
+                return Err(format!("{name}: requires `{}` twice", d.key));
+            }
+            if d.alias != d.key {
+                aliases.insert(id.clone(), d.alias.clone());
+            }
+            if let Some(t) = &d.target {
+                targets.insert(id.clone(), t.clone());
+            }
+            needs.push(id);
         }
         needs.sort();
-        needs.dedup();
         let l = Locked {
             name: k.clone(),
             version: v.clone(),
             hash: e.hash.clone(),
             signer: None,
+            git: sel.sources[k].clone(),
             dependencies: needs,
+            aliases,
+            targets,
         };
         match into.get(&name) {
             Some(old) if *old != l => {
@@ -165,8 +251,8 @@ pub fn resolve_workspace(
             ));
         }
     }
-    let mut shared: Vec<(String, Version)> = Vec::new();
-    let mut excepted: Vec<(String, Version)> = Vec::new();
+    let mut shared: Vec<Need> = Vec::new();
+    let mut excepted: Vec<Need> = Vec::new();
     let mut lock = Lock::default();
     let mut used_exceptions: BTreeSet<usize> = BTreeSet::new();
 
@@ -180,8 +266,7 @@ pub fn resolve_workspace(
 
     // Pass 1: classify each member's requirements.
     struct Want {
-        key: String,
-        req: manifest::Requirement,
+        need: Need,
         from_monorepo: bool,
         exception: bool,
     }
@@ -191,22 +276,15 @@ pub fn resolve_workspace(
             .map_err(|(_, msg)| format!("{}/islet.yaml: {msg}", m.path))?;
         let mut ws = Vec::new();
         for ((key, req), dep) in reqs.into_iter().zip(&m.manifest.dependencies) {
-            if req.package.is_some() || req.git.is_some() {
-                return Err(format!(
-                    "{}/islet.yaml: `{key}`: `package` and `git` sources are not supported yet",
-                    m.path
-                ));
-            }
-            check_major(&key, &req.version).map_err(|e| format!("{}/islet.yaml: {e}", m.path))?;
+            let need = Need::new(&key, &req).map_err(|e| format!("{}/islet.yaml: {e}", m.path))?;
             let exc = root.exceptions.iter().position(|x| {
-                x.package == key && x.version == req.version && x.members.contains(&m.path)
+                x.package == need.key && x.version == need.version && x.members.contains(&m.path)
             });
             if let Some(i) = exc {
                 used_exceptions.insert(i);
             }
             ws.push(Want {
-                key,
-                req,
+                need,
                 from_monorepo: dep.spec == DepSpec::FromMonorepo,
                 exception: exc.is_some(),
             });
@@ -223,20 +301,26 @@ pub fn resolve_workspace(
     }
     for (m, ws) in &wants {
         for w in ws {
-            if let Some(other) = by_name.get(split_key(&w.key).0) {
-                if other.manifest.package.version < w.req.version {
+            let n = &w.need;
+            if let Some(other) = by_name.get(split_key(&n.key).0) {
+                if other.manifest.package.version < n.version {
                     return Err(format!(
                         "{}/islet.yaml: `{}` needs {} but member {} is at {}",
-                        m.path, w.key, w.req.version, other.path, other.manifest.package.version
+                        m.path, n.alias, n.version, other.path, other.manifest.package.version
+                    ));
+                }
+                if n.target.is_some() || n.git.is_some() {
+                    return Err(format!(
+                        "{}/islet.yaml: `{}` is a member of this workspace, so it takes no `target` or `git`",
+                        m.path, n.alias
                     ));
                 }
                 continue;
             }
-            let root_dep = (w.key.clone(), w.req.version.clone());
             if w.exception {
-                excepted.push(root_dep);
+                excepted.push(n.clone());
             } else {
-                shared.push(root_dep);
+                shared.push(n.clone());
             }
         }
     }
@@ -245,38 +329,38 @@ pub fn resolve_workspace(
     let mut packages: BTreeMap<String, Locked> = BTreeMap::new();
     let shared_sel = select(&shared, idx)?;
     locked_from(&shared_sel, &mut packages)?;
-    let mut exc_sels: BTreeMap<(String, Version), Selection> = BTreeMap::new();
-    for root_dep in excepted {
-        if exc_sels.contains_key(&root_dep) {
-            continue;
+    let mut done: BTreeSet<(String, Version)> = BTreeSet::new();
+    for need in excepted {
+        if done.insert((need.key.clone(), need.version.clone())) {
+            let sel = select(std::slice::from_ref(&need), idx)?;
+            locked_from(&sel, &mut packages)?;
         }
-        let sel = select(std::slice::from_ref(&root_dep), idx)?;
-        locked_from(&sel, &mut packages)?;
-        exc_sels.insert(root_dep, sel);
     }
 
     // Pass 3: each member's own view.
     for (m, ws) in &wants {
         let mut deps = Vec::new();
         for w in ws {
-            if let Some(other) = by_name.get(split_key(&w.key).0) {
+            let n = &w.need;
+            if let Some(other) = by_name.get(split_key(&n.key).0) {
                 deps.push(MemberDep {
-                    key: w.key.clone(),
+                    key: n.alias.clone(),
                     source: Source::Path(other.path.clone()),
                 });
                 continue;
             }
             let version = if w.exception {
-                w.req.version.clone()
+                n.version.clone()
             } else {
-                shared_sel.selected[&w.key].clone()
+                shared_sel.selected[&n.key].clone()
             };
             deps.push(MemberDep {
-                key: w.key.clone(),
+                key: n.alias.clone(),
                 source: Source::Version {
                     version,
+                    package: (n.alias != n.key).then(|| n.key.clone()),
                     from_monorepo: w.from_monorepo,
-                    target: w.req.target.clone(),
+                    target: n.target.clone(),
                     exception: w.exception,
                 },
             });
@@ -328,39 +412,40 @@ impl Index for DirIndex {
         if !dir.is_dir() {
             return Err(format!("not found in {}", self.root.display()));
         }
-        let file = dir.join("islet.yaml");
-        let shown = file.display().to_string();
-        let src = std::fs::read_to_string(&file).map_err(|e| format!("{shown}: {e}"))?;
-        let m = manifest::parse_manifest(&shown, &src).map_err(|d| d.to_string())?;
-        if m.package.name != split_key(key).0 || m.package.version != *version {
-            return Err(format!(
-                "{shown}: says it is {}@{}, which is not where it was found",
-                m.package.name, m.package.version
-            ));
-        }
-        let mut deps = Vec::new();
-        for d in &m.dependencies {
-            match &d.spec {
-                DepSpec::Req(r) => {
-                    if r.package.is_some() || r.git.is_some() {
-                        return Err(format!(
-                            "{shown}: `{}`: `package` and `git` sources are not supported yet",
-                            d.key
-                        ));
-                    }
-                    deps.push((d.key.clone(), r.version.clone()));
-                }
-                DepSpec::FromMonorepo => {
-                    return Err(format!(
-                        "{shown}: `{}` uses `from: monorepo`, which a published package cannot",
-                        d.key
-                    ))
-                }
+        read_tree(&dir, key, version)
+    }
+}
+
+/// Read one package tree that should hold `key` at `version`: its requirements and its address.
+pub fn read_tree(dir: &Path, key: &str, version: &Version) -> Result<Entry, String> {
+    let file = dir.join("islet.yaml");
+    let shown = file.display().to_string();
+    let src = std::fs::read_to_string(&file).map_err(|e| format!("{shown}: {e}"))?;
+    let m = manifest::parse_manifest(&shown, &src).map_err(|d| d.to_string())?;
+    if m.package.name != split_key(key).0 || m.package.version != *version {
+        return Err(format!(
+            "{shown}: says it is {}@{}, not {}@{version}",
+            m.package.name,
+            m.package.version,
+            split_key(key).0
+        ));
+    }
+    let mut deps = Vec::new();
+    for d in &m.dependencies {
+        match &d.spec {
+            DepSpec::Req(r) => {
+                deps.push(Need::new(&d.key, r).map_err(|e| format!("{shown}: {e}"))?)
+            }
+            DepSpec::FromMonorepo => {
+                return Err(format!(
+                    "{shown}: `{}` uses `from: monorepo`, which a published package cannot",
+                    d.key
+                ))
             }
         }
-        let hash = store::tree_hash(&dir).map_err(|e| e.to_string())?;
-        Ok(Entry { hash, deps })
     }
+    let hash = store::tree_hash(dir).map_err(|e| e.to_string())?;
+    Ok(Entry { hash, deps })
 }
 
 /// The highest version of `key` in the folder index.
@@ -422,7 +507,7 @@ mod tests {
             let deps = self.0.get(&name).ok_or("not in the index")?;
             Ok(Entry {
                 hash: format!("{:0>64}", name.len()),
-                deps: deps.iter().map(|(k, x)| (k.to_string(), v(x))).collect(),
+                deps: deps.iter().map(|(k, x)| need(k, x)).collect(),
             })
         }
     }
@@ -432,8 +517,17 @@ mod tests {
             .map(|(k, d)| (k.to_string(), d.clone()))
             .collect())
     }
-    fn roots(items: &[(&str, &str)]) -> Vec<(String, Version)> {
-        items.iter().map(|(k, x)| (k.to_string(), v(x))).collect()
+    fn need(k: &str, x: &str) -> Need {
+        Need {
+            alias: k.into(),
+            key: k.into(),
+            version: v(x),
+            target: None,
+            git: None,
+        }
+    }
+    fn roots(items: &[(&str, &str)]) -> Vec<Need> {
+        items.iter().map(|(k, x)| need(k, x)).collect()
     }
 
     #[test]
@@ -639,7 +733,7 @@ mod tests {
         put("units", "0.2.4", "units", "");
         let idx = DirIndex { root: root.clone() };
         let e = idx.entry("json/v2", &v("2.0.1")).unwrap();
-        assert_eq!(e.deps, vec![("units".to_string(), v("0.2.4"))]);
+        assert_eq!(e.deps, vec![need("units", "0.2.4")]);
         assert_eq!(e.hash.len(), 64);
         let s = select(&roots(&[("json/v2", "2.0.1")]), &idx).unwrap();
         assert_eq!(s.selected.len(), 2);
