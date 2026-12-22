@@ -33,7 +33,7 @@ jobs:
 
   publish:
     needs: build
-    if: github.ref_type == 'tag'
+    if: ${{ !cancelled() && needs.build.outputs.ok == 'true' && github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
