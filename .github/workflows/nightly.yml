@@ -70,6 +70,7 @@ jobs:
 
   publish:
     needs: [plan, build]
+    if: ${{ !cancelled() && needs.build.outputs.ok == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -127,6 +128,7 @@ jobs:
   install:
     name: install script on ${{ matrix.os }}
     needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:

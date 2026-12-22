@@ -1,0 +1,80 @@
+# Builds and packages one target. Called by build-release.yml.
+name: build-target
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+      target:
+        required: true
+        type: string
+      os:
+        required: true
+        type: string
+      rust:
+        required: true
+        type: string
+      musl:
+        type: boolean
+        default: false
+    outputs:
+      started:
+        description: "true once a runner has taken the job; empty when none ever did"
+        value: ${{ jobs.build.outputs.started }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ inputs.target }}
+    runs-on: ${{ inputs.os }}
+    outputs:
+      started: ${{ steps.start.outputs.started }}
+    steps:
+      - id: start
+        shell: bash
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.rust }}
+      - name: Install musl tools
+        if: inputs.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        shell: bash
+        env:
+          ISLET_BUILD_VERSION: ${{ inputs.version }}
+        run: |
+          export ISLET_BUILD_COMMIT="$(git rev-parse --short=7 HEAD)"
+          export ISLET_BUILD_DATE="$(git show -s --format=%cs HEAD)"
+          case "${{ inputs.target }}" in
+            *windows) export RUSTFLAGS="-C target-feature=+crt-static" ;;
+          esac
+          cargo build --release --locked --target ${{ inputs.rust }}
+      - name: Smoke test
+        shell: bash
+        run: |
+          # The x86-64 macOS binary runs on the Apple silicon runner through Rosetta.
+          out="$(target/${{ inputs.rust }}/release/islet --version)"
+          echo "$out"
+          case "$out" in "islet ${{ inputs.version }}"*) ;; *) echo "wrong version"; exit 1 ;; esac
+      - name: Package
+        shell: bash
+        run: |
+          exe=target/${{ inputs.rust }}/release/islet
+          case "${{ inputs.target }}" in *windows) exe="$exe.exe" ;; esac
+          python3 tools/release/release.py package --binary "$exe" --target ${{ inputs.target }} --version "${{ inputs.version }}" --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ inputs.target }}
+          path: dist/*
+          if-no-files-found: error
