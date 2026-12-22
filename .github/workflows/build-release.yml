@@ -15,10 +15,6 @@ on:
         description: "The commit to build"
         required: true
         type: string
-    outputs:
-      ok:
-        description: "true when all six targets were built"
-        value: ${{ jobs.complete.outputs.ok }}
 
 permissions:
   contents: read
@@ -82,22 +78,3 @@ jobs:
       target: aarch64-macos
       rust: aarch64-apple-darwin
       os: blacksmith-6vcpu-macos-latest
-
-  # A job GitHub never ran ends as cancelled, which would mark the whole build as not successful even when the
-  # fallback built that target. Callers go by this job's answer instead.
-  complete:
-    needs: [build, macos-x86, macos-x86-fallback, macos-arm, macos-arm-fallback]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    outputs:
-      ok: ${{ steps.check.outputs.ok }}
-    steps:
-      - id: check
-        env:
-          OTHERS: ${{ needs.build.result == 'success' }}
-          X86: ${{ needs.macos-x86.result == 'success' || needs.macos-x86-fallback.result == 'success' }}
-          ARM: ${{ needs.macos-arm.result == 'success' || needs.macos-arm-fallback.result == 'success' }}
-        run: |
-          echo "linux and windows: $OTHERS, x86_64-macos: $X86, aarch64-macos: $ARM"
-          [ "$OTHERS$X86$ARM" = truetruetrue ] || exit 1
-          echo "ok=true" >> "$GITHUB_OUTPUT"

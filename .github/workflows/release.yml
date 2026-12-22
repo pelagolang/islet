@@ -33,7 +33,9 @@ jobs:
 
   publish:
     needs: build
-    if: ${{ !cancelled() && needs.build.outputs.ok == 'true' && github.ref_type == 'tag' }}
+    # Not `success()`: a Mac job GitHub never ran is left cancelled even when its fallback built the target.
+    # `sums --all` below fails unless all six archives arrived.
+    if: ${{ !cancelled() && github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -50,7 +52,7 @@ jobs:
         env:
           KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
-          python3 tools/release/release.py sums dist
+          python3 tools/release/release.py sums dist --all
           if [ -n "$KEY" ]; then
             umask 077
             printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem"
