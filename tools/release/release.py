@@ -3,7 +3,7 @@
 
   nightly-version --date YYYYMMDD --sha SHA [--tags FILE]   next nightly version, from the stable tags
   package --binary B --target T --version V --out DIR       one archive (tar.gz, or zip on Windows)
-  sums DIR                                                  write DIR/SHA256SUMS over every archive
+  sums DIR [--all]                                          write DIR/SHA256SUMS; --all wants every target
   prune-nightlies --names FILE --keep N                     asset names to delete, oldest builds first
 """
 import argparse
@@ -15,6 +15,7 @@ import tarfile
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+TARGETS = [f"{a}-{o}" for a in ("x86_64", "aarch64") for o in ("linux", "macos", "windows")]
 STABLE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 
@@ -52,10 +53,14 @@ def package(binary, target, version, out):
     return path
 
 
-def write_sums(directory):
+def write_sums(directory, every_target=False):
     names = sorted(n for n in os.listdir(directory) if n.endswith((".tar.gz", ".zip")))
     if not names:
         sys.exit(f"{directory}: no archives")
+    if every_target:
+        missing = [t for t in TARGETS if not any(n.endswith((f"-{t}.tar.gz", f"-{t}.zip")) for n in names)]
+        if missing:
+            sys.exit(f"{directory}: no archive for {', '.join(missing)}")
     with open(os.path.join(directory, "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as f:
         for n in names:
             with open(os.path.join(directory, n), "rb") as a:
@@ -86,6 +91,7 @@ def main():
         a.add_argument(name, required=True)
     a = sub.add_parser("sums")
     a.add_argument("dir")
+    a.add_argument("--all", action="store_true")
     a = sub.add_parser("prune-nightlies")
     a.add_argument("--names", required=True)
     a.add_argument("--keep", type=int, default=14)
@@ -96,7 +102,7 @@ def main():
     elif args.cmd == "package":
         print(package(args.binary, args.target, args.version, args.out))
     elif args.cmd == "sums":
-        print("\n".join(write_sums(args.dir)))
+        print("\n".join(write_sums(args.dir, args.all)))
     else:
         print("\n".join(prune(open(args.names).read().split(), args.keep)))
 

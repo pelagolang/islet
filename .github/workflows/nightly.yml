@@ -70,7 +70,9 @@ jobs:
 
   publish:
     needs: [plan, build]
-    if: ${{ !cancelled() && needs.build.outputs.ok == 'true' }}
+    # Not `success()`: a Mac job GitHub never ran is left cancelled even when its fallback built the target.
+    # `sums --all` below fails unless all six archives arrived.
+    if: ${{ !cancelled() && needs.plan.outputs.build == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -92,7 +94,7 @@ jobs:
         env:
           KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
-          python3 tools/release/release.py sums dist
+          python3 tools/release/release.py sums dist --all
           mv dist/SHA256SUMS "dist/SHA256SUMS-$VERSION"
           if [ -n "$KEY" ]; then
             umask 077
