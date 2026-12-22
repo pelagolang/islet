@@ -3,7 +3,7 @@ title: Commands
 description: Every islet command, grouped.
 ---
 
-`<dir>` is a project folder. `[vN]` is an optional major such as `/v2`. Anything not listed here is not built. Planned: `publish`, `audit`, `search` (see [What is built](../status.md)).
+`<dir>` is a project folder. `[vN]` is an optional major such as `/v2`. Anything not listed here is not built. See [What is built](../status.md) for what is planned.
 
 ## Dependencies
 
@@ -19,6 +19,14 @@ description: Every islet command, grouped.
 | `islet install <dir> [--index <dir>] [--registry <dir-or-address>] [--target <name>]` | Store and link the locked packages under `deps/` for a target (default: this system), write `deps/map.yaml`. |
 | `islet tree <dir>` | Print each member's dependencies from the lock. |
 | `islet check <file-or-dir>` | Check `islet.yaml`, `monorepo.yaml` and `islet.lock`, with line numbers. |
+
+## Publishing and looking
+
+| Command | Effect |
+| --- | --- |
+| `islet publish <package-dir> --registry <dir> --key <id> --log-key <id>` | The same as `registry publish`. |
+| `islet audit <dir> --registry <dir-or-address>` | Fail if a locked package was withdrawn, its key revoked, or it is not what the log records. |
+| `islet search [<text>] [--index <dir>] [--registry <dir-or-address>]` | Packages whose name holds the text, with their newest version. |
 
 ## Store
 

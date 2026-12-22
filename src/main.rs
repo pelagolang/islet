@@ -10,6 +10,7 @@ mod manifest;
 mod regen;
 mod registry;
 mod resolve;
+mod search;
 mod sign;
 mod store;
 #[allow(dead_code)] // a library until the local registry (S-4) uses it
@@ -82,6 +83,13 @@ usage:
   islet regen <dir> [--check] [--force]
                                    run the generators in <dir>/islet.yaml and pin what they wrote
                                    (--check: run nothing, fail if an output or input has changed)
+  islet publish <package-dir> --registry <dir> --key <id> --log-key <id>
+                                   the same as `islet registry publish`
+  islet audit <dir> --registry <dir-or-address>
+                                   check the locked packages against the registry's log: withdrawn, revoked
+                                   or changed
+  islet search [<text>] [--index <dir>] [--registry <dir-or-address>]
+                                   the packages whose name holds <text>, with their newest version
   islet tree <dir>                 print each member's dependencies from the islet.lock
 
 Packages come from the folder given by --index or ISLET_INDEX: <index>/<name>[/vN]/<version>/ holds one package.
@@ -650,6 +658,11 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ["update", dir, rest @ ..] => update_command(dir, rest),
+        ["publish", package, "--registry", dir, rest @ ..] => {
+            registry_command("publish", dir, &[&[*package], rest].concat())
+        }
+        ["audit", dir, "--registry", location] => audit_command(dir, location),
+        ["search", rest @ ..] => search_command(rest),
         ["tree", dir] => {
             let file = Path::new(dir).join("islet.lock");
             let shown = file.display().to_string();
@@ -864,6 +877,64 @@ fn update_command(dir: &str, rest: &[&str]) -> Result<(), String> {
     } else {
         std::fs::write(&file, &src).map_err(|e| format!("{shown}: {e}"))?;
         println!("updated {shown}; run `islet lock {dir}` next");
+    }
+    Ok(())
+}
+
+/// Is anything in `<dir>/islet.lock` withdrawn, signed by a revoked key, or not what the registry's log records?
+fn audit_command(dir: &str, location: &str) -> Result<(), String> {
+    let file = Path::new(dir).join("islet.lock");
+    let shown = file.display().to_string();
+    let src = std::fs::read_to_string(&file).map_err(|e| format!("{shown}: {e}"))?;
+    let l = lock::parse_lock(&shown, &src).map_err(|d| d.to_string())?;
+    let store = open_store(dir)?;
+    let c = registry::Client::open(location, store.root())?;
+    let head = c.check_head()?;
+    let audit = c.audit(&head)?;
+    for note in c.check_lock(&head, &audit, &l, Some(&l))? {
+        println!("{note}");
+    }
+    for p in l.packages.iter().filter(|p| p.git.is_some()) {
+        println!("not checked: {}@{} comes from git", p.name, p.version);
+    }
+    Ok(())
+}
+
+fn search_command(rest: &[&str]) -> Result<(), String> {
+    let mut index: Option<String> = std::env::var("ISLET_INDEX").ok();
+    let mut registry_loc: Option<&str> = None;
+    let mut term = "";
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--index" => index = Some(it.next().ok_or("--index needs a folder")?.to_string()),
+            "--registry" => {
+                registry_loc = Some(it.next().ok_or("--registry needs a folder or address")?)
+            }
+            a if term.is_empty() && !a.starts_with('-') => term = a,
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    let found = match registry_loc {
+        Some(location) => {
+            let store = open_store(".")?;
+            let c = registry::Client::open(location, store.root())?;
+            let head = c.check_head()?;
+            let audit = c.audit(&head)?;
+            let mut found = std::collections::BTreeMap::new();
+            for k in audit.releases.keys().filter(|k| !audit.yanked.contains(k)) {
+                if let Some(v) = manifest::Version::parse(&k.1) {
+                    search::newest(&mut found, k.0.clone(), v);
+                }
+            }
+            found
+        }
+        None => search::folder(Path::new(
+            &index.ok_or("search needs --index or --registry")?,
+        ))?,
+    };
+    for (key, version) in found.iter().filter(|(k, _)| k.contains(term)) {
+        println!("{key} {version}");
     }
     Ok(())
 }

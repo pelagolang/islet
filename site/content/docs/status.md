@@ -14,6 +14,7 @@ This page is the one place that says what is real. Anywhere else, a feature with
 | Resolution | Minimal version selection, majors in the import path, workspaces with a shared table and visible exceptions. |
 | Updating | `islet update`, comparing public interfaces with `pelago api`. |
 | Generators | `islet regen`, with outputs pinned in the lock. |
+| Publishing | `islet publish`, `audit` and `search` against a folder or a registry. |
 | Sources | An index folder, a registry or a git repository; renamed packages; dependencies for one target only. |
 | Dependencies | `islet add`, `remove`, `lock`, `install`, `tree`, with comment-preserving edits to `islet.yaml`. |
 | Signing | Ed25519 keys (OS key store or key file), `sign`, `verify`, signer pins, `trust`, signed `rotate`. |
@@ -24,6 +25,5 @@ This page is the one place that says what is real. Anywhere else, a feature with
 
 - Building the C sources listed in `islet.yaml`. The compiler first needs a way to be told where a built library is.
 - A public registry. Hosting is undecided; until it exists, packages come from a folder or a registry you run yourself.
-- `islet publish`, `audit` and `search` at the top level. Publishing to a registry folder already works through `islet registry publish`.
 - A lookup of yanks and revocations that scales to a very large registry without reading every log entry.
-- Prebuilt downloads of `islet`. Build it from source for now (see [Install](./getting-started/install.md)).
+- A first tagged release of `islet`. The release workflow is ready (see [Install](./getting-started/install.md)).

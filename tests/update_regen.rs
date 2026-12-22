@@ -115,3 +115,62 @@ fn regen_runs_once_pins_and_checks() {
     assert!(islet(&base, &["regen", "app"]).0);
     assert_eq!(runs(), 2);
 }
+
+#[test]
+fn publish_search_and_audit_against_a_folder_registry() {
+    let base = scratch("registry");
+    let run = |args: &[&str]| {
+        let (ok, out) = islet(&base, args);
+        assert!(ok, "{args:?}: {out}");
+        out
+    };
+    std::env::set_var("ISLET_KEY_BACKEND", "file");
+    let key = || run(&["key", "gen"]).lines().next().unwrap().to_string();
+    let (publisher, log) = (key(), key());
+    write(
+        &base.join("units/islet.yaml"),
+        "format: 1\npackage:\n  name: units\n  version: 1.0.0\n",
+    );
+    write(
+        &base.join("app/islet.yaml"),
+        "format: 1\npackage:\n  name: app\n  version: 0.1.0\ndependencies:\n  units: 1.0.0\n",
+    );
+    run(&[
+        "registry",
+        "init",
+        "reg",
+        "--origin",
+        "test",
+        "--log-key",
+        &log,
+    ]);
+    run(&[
+        "publish",
+        "units",
+        "--registry",
+        "reg",
+        "--key",
+        &publisher,
+        "--log-key",
+        &log,
+    ]);
+    run(&["registry", "add", "reg", "--log-key", &log]);
+    assert_eq!(
+        run(&["search", "uni", "--registry", "reg"]),
+        "units 1.0.0\n"
+    );
+    run(&["lock", "app", "--registry", "reg"]);
+    run(&["audit", "app", "--registry", "reg"]);
+    run(&[
+        "registry",
+        "yank",
+        "reg",
+        "units@1.0.0",
+        "--key",
+        &publisher,
+        "--log-key",
+        &log,
+    ]);
+    let (ok, out) = islet(&base, &["audit", "app", "--registry", "reg"]);
+    assert!(!ok && out.contains("yanked"), "{out}");
+}
