@@ -43,6 +43,16 @@ impl Task {
     }
 }
 
+/// `canonicalize` without the `\\?\` prefix Windows gives it, which git and C compilers do not take.
+fn absolute(path: &Path) -> Result<PathBuf, String> {
+    let full = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = full.to_string_lossy();
+    Ok(match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => full,
+    })
+}
+
 fn digest(parts: &[String]) -> String {
     blake3::to_hex(&blake3::hash(parts.join("\n").as_bytes()))
 }
@@ -402,37 +412,105 @@ fn place(root: &Path, member: &str, program: &[u8]) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+type Built = Result<(Vec<u8>, Option<Vec<u8>>), String>;
+
+fn start(cmd: &mut Command) -> Result<std::process::Output, String> {
+    cmd.output()
+        .map_err(|e| format!("cannot run pelago (set PELAGO to its path): {e}"))
+}
+
+/// The files of the member and what it uses that the compiler does not read as code. A test may read them, so
+/// a pass the compiler remembers is only good while they are the same.
+fn data_salt(ws: &Workspace, member: &str) -> Result<String, String> {
+    let (members, packages) = ws.closure(member);
+    let mut parts: Vec<String> = packages.into_iter().collect();
+    for m in members.iter().map(String::as_str).chain([member]) {
+        let dir = ws.dir(m);
+        let mut all = Vec::new();
+        files(&dir, &[], &mut all)?;
+        all.sort();
+        for f in all
+            .iter()
+            .filter(|f| f.extension().is_none_or(|x| x != "pel"))
+        {
+            let bytes = fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+            parts.push(format!(
+                "{} {}",
+                f.strip_prefix(&ws.root).unwrap_or(f).display(),
+                blake3::to_hex(&blake3::hash(&bytes))
+            ));
+        }
+    }
+    Ok(digest(&parts))
+}
+
+/// `test` or `build` one member. `passes` is where the compiler remembers the tests that passed.
 fn compile(
     ws: &Workspace,
     task: Task,
     member: &str,
     scratch: &Path,
-) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    passes: Option<&Path>,
+) -> Result<Built, String> {
     let mut cmd = Command::new(pelago());
     cmd.current_dir(&ws.root).arg(task.name());
     let program = scratch.join("program");
     if task == Task::Build {
         let libs = ws.root.join("deps").join("lib");
         if libs.is_dir() {
-            let libs = fs::canonicalize(&libs).map_err(|e| format!("{}: {e}", libs.display()))?;
-            cmd.arg(format!("--lib-path={}", libs.display()));
+            cmd.arg(format!("--lib-path={}", absolute(&libs)?.display()));
         }
         cmd.arg("-o").arg(&program);
+    } else if let Some(passes) = passes {
+        cmd.arg("--cache").arg(passes);
+        cmd.arg("--cache-salt").arg(data_salt(ws, member)?);
     }
-    let done = cmd
-        .arg(member)
-        .output()
-        .map_err(|e| format!("cannot run pelago (set PELAGO to its path): {e}"))?;
+    let done = start(cmd.arg(member))?;
     let log = [done.stdout, done.stderr].concat();
     if !done.status.success() {
-        return Err(String::from_utf8_lossy(&log).trim_end().to_string());
+        return Ok(Err(String::from_utf8_lossy(&log).trim_end().to_string()));
     }
     let artifact = if task == Task::Build {
         Some(fs::read(&program).map_err(|e| format!("{}: {e}", program.display()))?)
     } else {
         None
     };
-    Ok((log, artifact))
+    Ok(Ok((log, artifact)))
+}
+
+/// Check several members with one run of the compiler, which then reads what they share once. Its report ends
+/// each member with `checked <path>: ok` or `failed` (a single member is told by the exit status alone).
+fn check_together(ws: &Workspace, members: &[&str]) -> Result<Vec<Built>, String> {
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let done = start(
+        Command::new(pelago())
+            .current_dir(&ws.root)
+            .arg("check")
+            .args(members),
+    )?;
+    let log = [done.stdout, done.stderr].concat();
+    let text = String::from_utf8_lossy(&log).into_owned();
+    let results: Vec<Built> = members
+        .iter()
+        .map(|m| {
+            let ok = if members.len() == 1 {
+                done.status.success()
+            } else {
+                text.lines().any(|l| l == format!("checked {m}: ok"))
+            };
+            if ok {
+                Ok((format!("checked {m}: ok\n").into_bytes(), None))
+            } else {
+                Err(String::new())
+            }
+        })
+        .collect();
+    if results.iter().any(Result::is_err) {
+        println!("{}", text.trim_end());
+    }
+    Ok(results)
 }
 
 /// Run `task` for every member it applies to (or those named). Returns the members that failed.
@@ -444,7 +522,7 @@ pub fn run(
     store_root: &Path,
     remote: Option<&Remote>,
 ) -> Result<Vec<String>, String> {
-    let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let root = absolute(root)?;
     let mut ws = Workspace::open(&root)?;
     let members = ws.members();
     if let Some(bad) = only.iter().find(|o| !members.iter().any(|m| m == *o)) {
@@ -456,7 +534,8 @@ pub fn run(
         .join("tasks")
         .join(format!("tmp-{}", std::process::id()));
     fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
-    let mut failed = Vec::new();
+    let passes = absolute(&scratch)?.with_file_name("tests");
+    let mut wanted = Vec::new();
     for member in members {
         if !(only.is_empty() || only.contains(&member.as_str())) || !ws.applies(task, &member) {
             continue;
@@ -472,22 +551,45 @@ pub fn run(
                 Some((e, "from the shared cache"))
             })
         };
+        wanted.push((member, key, known));
+    }
+    let unknown: Vec<&str> = wanted
+        .iter()
+        .filter(|w| w.2.is_none())
+        .map(|w| w.0.as_str())
+        .collect();
+    let mut checked = match task {
+        Task::Check => check_together(&ws, &unknown)?,
+        _ => Vec::new(),
+    }
+    .into_iter();
+    let mut failed = Vec::new();
+    for (member, key, known) in wanted {
         let (artifact, how) = match known {
             Some(((_, artifact), how)) => (artifact, how),
-            None => match compile(&ws, task, &member, &scratch) {
-                Ok((log, artifact)) => {
-                    local.put(&key, &log, artifact.as_deref())?;
-                    if let Some(r) = remote {
-                        r.put(&key, &log, artifact.as_deref())?;
+            None => {
+                let built = match task {
+                    Task::Check => checked.next().ok_or("a member was not checked")?,
+                    _ => compile(&ws, task, &member, &scratch, (!force).then_some(&passes))?,
+                };
+                match built {
+                    Ok((log, artifact)) => {
+                        local.put(&key, &log, artifact.as_deref())?;
+                        if let Some(r) = remote {
+                            r.put(&key, &log, artifact.as_deref())?;
+                        }
+                        (artifact, "ran")
                     }
-                    (artifact, "ran")
+                    Err(e) => {
+                        println!("{} {member}: failed", task.name());
+                        if !e.is_empty() {
+                            println!("{e}");
+                        }
+                        failed.push(member);
+                        continue;
+                    }
                 }
-                Err(e) => {
-                    println!("{} {member}: failed\n{e}", task.name());
-                    failed.push(member);
-                    continue;
-                }
-            },
+            }
         };
         match artifact {
             Some(a) => {
@@ -547,7 +649,7 @@ fn checkout(root: &Path, rev: &str, to: &Path) -> Result<(), String> {
 
 /// The members whose `check` and whose `test`/`build` results a change since `rev` can alter.
 pub fn affected(root: &Path, rev: &str) -> Result<(Vec<String>, Vec<String>), String> {
-    let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let root = absolute(root)?;
     let scratch = std::env::temp_dir().join(format!("islet-affected-{}", std::process::id()));
     let _ = fs::remove_dir_all(&scratch);
     let result = (|| {

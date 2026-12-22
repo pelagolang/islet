@@ -1,8 +1,6 @@
-//! `islet run` and `islet affected`, through the command. A shell script stands in for the compiler.
-#![cfg(unix)]
+//! `islet run` and `islet affected`, through the command. A small program built here stands in for the compiler.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,7 +13,10 @@ fn command(base: &Path, program: &str, args: &[&str], env: &[(&str, &str)]) -> (
     let out = Command::new(program)
         .args(args)
         .env("ISLET_STORE", base.join("store"))
-        .env("PELAGO", base.join("pelago"))
+        .env(
+            "PELAGO",
+            base.join(format!("pelago{}", std::env::consts::EXE_SUFFIX)),
+        )
         .envs(env.iter().copied())
         .current_dir(base)
         .output()
@@ -28,16 +29,49 @@ fn islet(base: &Path, args: &[&str]) -> (bool, String) {
     command(base, env!("CARGO_BIN_EXE_islet"), args, &[])
 }
 
+const STAND_IN: &str = r#"
+use std::path::Path;
+fn broken(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+        let p = e.path();
+        if p.is_dir() {
+            broken(&p)
+        } else {
+            std::fs::read_to_string(p).unwrap_or_default().contains("broken")
+        }
+    })
+}
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args[0].as_str() {
+        "--version" => println!("v1"),
+        "api" => print!("{}", std::fs::read_to_string(Path::new(&args[1]).join("api.pel")).unwrap()),
+        _ => {
+            let mut failed = false;
+            for m in &args[1..] {
+                let bad = broken(Path::new(m));
+                failed |= bad;
+                println!("checked {m}: {}", if bad { "failed" } else { "ok" });
+            }
+            std::process::exit(failed as i32);
+        }
+    }
+}
+"#;
+
 /// `apps/tool` uses `libs/core`. The stand-in's interface of a member is its `api.pel`, and checking a member
 /// that holds the word `broken` fails.
 fn workspace(tag: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("islet-ws-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
-    write(
-        &base.join("pelago"),
-        "#!/bin/sh\ncase $1 in\n--version) echo v1;;\napi) cat \"$2/api.pel\";;\n*) ! grep -rq broken \"$2\";;\nesac\n",
-    );
-    fs::set_permissions(base.join("pelago"), fs::Permissions::from_mode(0o755)).unwrap();
+    write(&base.join("pelago.rs"), STAND_IN);
+    let built = Command::new("rustc")
+        .arg("-o")
+        .arg(base.join(format!("pelago{}", std::env::consts::EXE_SUFFIX)))
+        .arg(base.join("pelago.rs"))
+        .status()
+        .unwrap();
+    assert!(built.success());
     write(
         &base.join("ws/monorepo.yaml"),
         "format: 1\nworkspace:\n  members:\n    - libs/core\n    - apps/tool\ncache:\n  remote: file://../shared\n",

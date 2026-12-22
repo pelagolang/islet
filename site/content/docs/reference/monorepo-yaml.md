@@ -39,7 +39,7 @@ exception:
 
 ## Tasks
 
-`islet run check|test|build <dir> [<member>...]` runs the compiler for every member and skips what is already known to pass. `test` covers members with a `tests/` folder, and `build` members with a `fn main`, whose programs are put in `.islet/out/`. Only successes are kept. `--force` runs everything again. The compiler is `pelago`, or the one named by `PELAGO`.
+`islet run check|test|build <dir> [<member>...]` runs the compiler for every member and skips what is already known to pass. `test` covers members with a `tests/` folder, and `build` members with a `fn main`, whose programs are put in `.islet/out/`. Only successes are kept. `--force` runs everything again. `check` hands every member that needs it to the compiler at once, so what they share is read once. When a member's tests run again, a test that passed is skipped if the code it reaches, and the files beside it that are not code, are unchanged. The compiler is `pelago`, or the one named by `PELAGO`.
 
 | Task | Runs again when |
 | --- | --- |
