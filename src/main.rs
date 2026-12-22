@@ -1,6 +1,7 @@
 //! Islet, the package manager for Pelago. Stage 0: the store, the manifests, the lock and the resolver.
 
 mod blake3;
+mod cbuild;
 mod edit;
 mod git;
 mod install;
@@ -611,6 +612,22 @@ fn run(args: &[String]) -> Result<(), String> {
                 root: PathBuf::from(index.unwrap_or_default()),
             };
             let r = install::install(Path::new(dir), &l, &idx, &store, &target)?;
+            // C sources, of the packages this build reaches and of the project itself.
+            let project = Path::new(dir);
+            let libs = project.join("deps").join("lib");
+            let mut built = 0;
+            let packages = install::wanted(&l, &target)
+                .into_iter()
+                .map(|id| project.join("deps").join(id));
+            for from in packages.chain(l.members.iter().map(|m| project.join(&m.path))) {
+                built += usize::from(cbuild::build(&from, &libs, &target)?);
+            }
+            if built > 0 {
+                println!(
+                    "built {built} C libraries: compile with --lib-path={}",
+                    libs.display()
+                );
+            }
             println!(
                 "installed {} packages ({} newly stored, {} linked) into {}",
                 install::wanted(&l, &target).len(),

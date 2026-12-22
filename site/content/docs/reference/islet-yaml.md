@@ -84,4 +84,16 @@ A `tool` ending in `.pel` runs with `pelago run`; one containing `/` is a progra
 
 ## `c`
 
-C inputs for bindings: `sources` (files) and `system` (system libraries). `islet check` reads them, but **building them is [planned](../status.md)**. A system library can be used today by naming it in the source with `@link("name")`.
+C code the package needs: `sources` (files inside the package) and `system` (libraries to link them with).
+
+```yaml
+c:
+  sources:
+    - fast.c
+  system:
+    - m
+```
+
+`islet install` builds the sources of each package into one shared library in `deps/lib`, named after the package (`json/v2` becomes `json-v2`). The package's code declares `@link("json-v2")`, and you build the program with `--lib-path=deps/lib`. A built program needs the library with it: keep it beside the program.
+
+The compiler is `CC`, or `cc` (`gcc` on Windows). `islet` chooses the arguments, so a package cannot add flags or run a script. The library is built only for the machine you are on, not for another `--target`. On Windows with a compiler that does not export every function, mark yours `__declspec(dllexport)`.
