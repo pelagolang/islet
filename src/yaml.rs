@@ -168,7 +168,7 @@ fn looks_numeric(s: &str) -> bool {
     if !(c.is_ascii_digit() || c == '.') {
         return false;
     }
-    if t.len() > 2 && matches!(&t[..2], "0x" | "0o" | "0b") {
+    if t.len() > 2 && ["0x", "0o", "0b"].iter().any(|p| t.starts_with(p)) {
         return true;
     }
     if t.eq_ignore_ascii_case(".inf") || t.eq_ignore_ascii_case(".nan") {
@@ -790,8 +790,9 @@ mod tests {
 
     #[test]
     fn a_key_may_start_with_a_letter_of_several_bytes() {
-        let t = parse("é: 1\n").unwrap();
+        let t = parse("é: 1\nb: 1é\n").unwrap();
         assert_eq!(get(&t, "é"), &Val::Int(1));
+        assert_eq!(get(&t, "b"), &Val::Str("1é".into()));
     }
 
     #[test]
