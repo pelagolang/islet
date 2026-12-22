@@ -28,6 +28,7 @@ use store::{Store, Verdict};
 const USAGE: &str = "islet 0.0.1, the package manager for Pelago
 
 usage:
+  islet --version                  the version, and the commit a release was built from
   islet store put <dir>            copy a folder into the store; prints its hash
   islet store path <hash>          print where a stored tree lives
   islet store info                 where the store is, how many trees, how many bytes
@@ -106,6 +107,19 @@ ISLET_KEY_BACKEND=file keeps new private keys in a file instead of the system ke
 The store is the folder named by ISLET_STORE if set; otherwise `.islet` at the drive root on Windows
 and `~/.islet` elsewhere.";
 
+/// What `islet --version` prints. Release builds set the variables; a local build reports the
+/// version in Cargo.toml.
+fn version_line() -> String {
+    let version = option_env!("ISLET_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    match (
+        option_env!("ISLET_BUILD_COMMIT"),
+        option_env!("ISLET_BUILD_DATE"),
+    ) {
+        (Some(commit), Some(date)) => format!("islet {version} ({commit} {date})"),
+        _ => format!("islet {version}"),
+    }
+}
+
 /// Check one file by its name. Returns the diagnostics as text; empty means the file is fine.
 fn check_file(path: &Path) -> Result<String, String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -178,6 +192,10 @@ fn run(args: &[String]) -> Result<(), String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let open = |near: &str| Store::for_project(Path::new(near)).map_err(|e| e.to_string());
     match a.as_slice() {
+        ["--version" | "-V" | "version"] => {
+            println!("{}", version_line());
+            Ok(())
+        }
         ["hash", dir] => {
             println!(
                 "{}",

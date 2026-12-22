@@ -1,5 +1,5 @@
-# A pushed `v*` tag builds islet for every target and publishes the files with their SHA-256 sums.
-# A manual run builds the same files without publishing them.
+# A pushed `v*` tag builds islet for every target and publishes the files with their SHA-256 sums and, when
+# the RELEASE_SIGNING_KEY secret is set, an Ed25519 signature. A manual run only builds the files.
 name: release
 
 on:
@@ -11,35 +11,25 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          - { os: ubuntu-22.04, name: linux-x86_64 }
-          - { os: ubuntu-22.04-arm, name: linux-aarch64 }
-          - { os: windows-latest, name: windows-x86_64 }
-          - { os: windows-11-arm, name: windows-aarch64 }
-          - { os: macos-15-intel, name: macos-x86_64 }
-          - { os: macos-latest, name: macos-aarch64 }
-    runs-on: ${{ matrix.os }}
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.info.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - run: cargo build --release --locked
-      - name: Archive
-        shell: bash
+      - id: info
         run: |
-          mkdir -p dist "islet-${{ matrix.name }}"
-          cp target/release/islet* LICENSE-MIT LICENSE-APACHE README.md "islet-${{ matrix.name }}/"
-          rm -f "islet-${{ matrix.name }}/islet.d"
-          if [[ "${{ runner.os }}" == Windows ]]; then
-            7z a "dist/islet-${{ matrix.name }}.zip" "islet-${{ matrix.name }}"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            tar -czf "dist/islet-${{ matrix.name }}.tar.gz" "islet-${{ matrix.name }}"
+            echo "version=0.0.0-test" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: archive-${{ matrix.name }}
-          path: dist/*
+
+  build:
+    needs: plan
+    uses: ./.github/workflows/build-release.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      ref: ${{ github.sha }}
 
   publish:
     needs: build
@@ -56,7 +46,21 @@ jobs:
           pattern: archive-*
           path: dist
           merge-multiple: true
-      - name: Checksums
-        run: cd dist && sha256sum islet-* > SHA256SUMS
+      - name: Checksums and signature
+        env:
+          KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          python3 tools/release/release.py sums dist
+          if [ -n "$KEY" ]; then
+            umask 077
+            printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem"
+            openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/key.pem" -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
+            rm -f "$RUNNER_TEMP/key.pem"
+          else
+            echo "::warning::RELEASE_SIGNING_KEY is not set: this release has checksums but no signature"
+          fi
       - name: Create the release
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "islet ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+        run: |
+          args=(--title "islet ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag)
+          case "$GITHUB_REF_NAME" in *-*) args+=(--prerelease --latest=false) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* "${args[@]}"
