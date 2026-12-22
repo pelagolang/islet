@@ -6,10 +6,11 @@ description: A registry is a folder of static files with an append-only transpar
 A registry is a **folder of static files**, the same files a CDN would serve. You can run one on your machine today; a public one does not exist yet (see [What is built](../status.md)).
 
 ```text
-registry.yaml                 format: 1, origin: <log name>
+registry.yaml                 format: 2, origin: <log name>
 head.yaml                     the signed tree head (log signature, witness cosignatures)
 tile/<level>/<n>              hash tiles
-tile/entries/<n>              entry tiles: release, yank and revoke entries
+tile/entries/<n>              entry tiles: release entries
+revocations/tile/...          a second log of the same shape: yank and revoke entries only
 lookup/<key>/<version>        where the release entry is in the log
 pkg/<key>/<version>/          the package files
 pkg/<key>/<version>.sigs/     the publisher's signature
@@ -38,4 +39,13 @@ It also refuses a yanked release, a revoked key, two releases of one version, an
 
 ## Audits
 
-The first audit reads every log entry. Later audits fetch only entries added since, continuing from a summary saved in the store. Looking up a single yank or revocation without that summary is [not built yet](../status.md); a very large registry will need an index for it.
+Releases are in one log and yanks and revocations in another. The signed head covers both, so a registry cannot show one without the other.
+
+What a client reads depends on whether you require witnesses:
+
+- **With witnesses** (`--need 1` or more), an audit reads the yank and revoke log, plus a proof for each package your lock uses. Its cost follows what was withdrawn, not what was published. That no version was released twice is checked by the witnesses: `registry cosign` reads both logs and refuses to sign if one was.
+- **Without witnesses**, nobody else checks that, so the client reads both logs itself.
+
+The first audit reads every entry it needs. Later audits fetch only entries added since, continuing from a summary saved in the store. `islet update`, `islet search` and `islet registry check` need the list of releases, so they read both logs.
+
+A registry made before the second log (`format: 1`) is refused with a message. Make it again with `islet registry init` and publish its packages again.

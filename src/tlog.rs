@@ -725,8 +725,8 @@ impl Entry {
 
 // ---- signed tree heads and witnesses ---------------------------------------------------------------------------
 
-const HEAD_DOMAIN: &str = "islet-log-head-v1";
-const WITNESS_DOMAIN: &str = "islet-witness-v1";
+const HEAD_DOMAIN: &str = "islet-log-head-v2";
+const WITNESS_DOMAIN: &str = "islet-witness-v2";
 
 /// The size and root of a log at one moment: what a head says, and what the log key signs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -735,6 +735,10 @@ pub struct Head {
     pub origin: String,
     pub size: u64,
     pub root: Hash,
+    /// The second, small log that holds only yanks and revocations, so a client can read all of those without
+    /// reading every release. Signing both in one statement keeps a registry from showing one without the other.
+    pub revocations_size: u64,
+    pub revocations_root: Hash,
 }
 
 fn origin_ok(o: &str) -> bool {
@@ -747,10 +751,12 @@ fn origin_ok(o: &str) -> bool {
 impl Head {
     fn body(&self) -> String {
         format!(
-            "origin: {}\nsize: {}\nroot: {}\n",
+            "origin: {}\nsize: {}\nroot: {}\nrevocations-size: {}\nrevocations-root: {}\n",
             self.origin,
             self.size,
-            hex(&self.root)
+            hex(&self.root),
+            self.revocations_size,
+            hex(&self.revocations_root)
         )
     }
 
@@ -863,10 +869,12 @@ impl SignedHead {
     pub fn to_text(&self) -> Result<String, String> {
         self.head.log_statement()?;
         let mut out = format!(
-            "# islet signed tree head: written by islet, do not edit.\nformat: 1\norigin: {}\nsize: {}\nroot: {}\nsignature:\n  public: {}\n  signature: {}\n",
+            "# islet signed tree head: written by islet, do not edit.\nformat: 2\norigin: {}\nsize: {}\nroot: {}\nrevocations-size: {}\nrevocations-root: {}\nsignature:\n  public: {}\n  signature: {}\n",
             yaml::string(&self.head.origin),
             self.head.size,
             yaml::quoted(&hex(&self.head.root)),
+            self.head.revocations_size,
+            yaml::quoted(&hex(&self.head.revocations_root)),
             yaml::quoted(&sign::hex(&self.log.public)),
             yaml::quoted(&sign::hex(&self.log.signature)),
         );
@@ -890,21 +898,25 @@ impl SignedHead {
     fn read(src: &str) -> Result<SignedHead, PErr> {
         let root = yaml::parse(src)?;
         for e in &root.entries {
-            if !["format", "origin", "size", "root", "signature", "witnesses"]
-                .contains(&e.key.as_str())
+            if ![
+                "format",
+                "origin",
+                "size",
+                "root",
+                "revocations-size",
+                "revocations-root",
+                "signature",
+                "witnesses",
+            ]
+            .contains(&e.key.as_str())
             {
                 return Err(PErr::new(e.key_at, format!("unknown key `{}`", e.key)));
             }
         }
         match root.get("format") {
-            Some(n) if n.v == Val::Int(1) => {}
-            Some(n) => {
-                return Err(PErr::new(
-                    n.at,
-                    "unsupported `format` (this islet reads `format: 1`)",
-                ))
-            }
-            None => return Err(PErr::new(0, "a head needs `format: 1`")),
+            Some(n) if n.v == Val::Int(2) => {}
+            Some(n) => return Err(PErr::new(n.at, OLD_FORMAT)),
+            None => return Err(PErr::new(0, "a head needs `format: 2`")),
         }
         let need = |k: &str| {
             root.get(k)
@@ -919,19 +931,21 @@ impl SignedHead {
                 ))
             }
         };
-        let size = match &need("size")?.v {
-            Val::Int(n) if *n >= 0 => *n as u64,
-            _ => return Err(PErr::new(need("size")?.at, "`size` is a whole number")),
+        let number = |k: &str| match &need(k)?.v {
+            Val::Int(n) if *n >= 0 => Ok(*n as u64),
+            _ => Err(PErr::new(need(k)?.at, format!("`{k}` is a whole number"))),
         };
-        let root_hash = match &need("root")?.v {
-            Val::Str(s) if tree_ok(s) => blake3::from_hex(s).expect("checked"),
-            _ => {
-                return Err(PErr::new(
-                    need("root")?.at,
-                    "`root` must be 64 lowercase hex digits",
-                ))
-            }
+        let hash = |k: &str| match &need(k)?.v {
+            Val::Str(s) if tree_ok(s) => Ok(blake3::from_hex(s).expect("checked")),
+            _ => Err(PErr::new(
+                need(k)?.at,
+                format!("`{k}` must be 64 lowercase hex digits"),
+            )),
         };
+        let size = number("size")?;
+        let root_hash = hash("root")?;
+        let revocations_size = number("revocations-size")?;
+        let revocations_root = hash("revocations-root")?;
         fn keysig(n: &yaml::Node) -> Result<KeySig, PErr> {
             let Val::Table(t) = &n.v else {
                 return Err(PErr::new(n.at, "a signature is a mapping"));
@@ -977,6 +991,8 @@ impl SignedHead {
                 origin,
                 size,
                 root: root_hash,
+                revocations_size,
+                revocations_root,
             },
             log,
             witnesses,
@@ -984,27 +1000,47 @@ impl SignedHead {
     }
 }
 
-/// A client that kept `old` accepts `new` only if the log grew: the same root at the same size, or a consistency
-/// proof from the old head to the new one. A log that rewrites history cannot produce the proof.
-pub fn check_update(old: &Head, new: &Head, proof: &[Hash]) -> Result<(), String> {
+/// Said for any registry file written before the revocation log.
+pub const OLD_FORMAT: &str = "unsupported `format`: this islet reads registry format 2 (with a revocation log); \
+     a format 1 registry has to be made again with `islet registry init` and its packages published again";
+
+/// A client that kept `old` accepts `new` only if both logs grew: the same root at the same size, or a
+/// consistency proof from the old head to the new one (`proof` for releases, `revocations` for the other log).
+/// A log that rewrites history cannot produce the proof.
+pub fn check_update(
+    old: &Head,
+    new: &Head,
+    proof: &[Hash],
+    revocations: &[Hash],
+) -> Result<(), String> {
     if old.origin != new.origin {
         return Err("the two heads are of different logs".into());
     }
-    verify_consistency(old.size, new.size, &old.root, &new.root, proof)
+    verify_consistency(old.size, new.size, &old.root, &new.root, proof)?;
+    verify_consistency(
+        old.revocations_size,
+        new.revocations_size,
+        &old.revocations_root,
+        &new.revocations_root,
+        revocations,
+    )
+    .map_err(|e| format!("the revocation log: {e}"))
 }
 
 /// What a witness does before it cosigns: the log's signature must verify, and the head must extend the last one
-/// the witness cosigned (`previous`, with the proof). Returns the witness's signature to add to the head.
+/// the witness cosigned (`previous`, with the proofs). Returns the witness's signature to add to the head. The
+/// witness must also have read the entries: see `Registry::cosign`.
 pub fn witness_cosign(
     witness_secret: &[u8; 32],
     log_key: &str,
     previous: Option<&Head>,
     proof: &[Hash],
+    revocations: &[Hash],
     signed: &SignedHead,
 ) -> Result<KeySig, String> {
     signed.verify(&signed.head.origin, log_key, &[], 0)?;
     if let Some(prev) = previous {
-        check_update(prev, &signed.head, proof)?;
+        check_update(prev, &signed.head, proof, revocations)?;
     }
     let (public, signature) =
         sign::sign_bytes(witness_secret, signed.head.witness_statement()?.as_bytes());
@@ -1426,6 +1462,8 @@ mod tests {
                 origin: origin.into(),
                 size: l.size(),
                 root: l.root(),
+                revocations_size: 0,
+                revocations_root: empty_root(),
             },
             secret,
         )
@@ -1501,7 +1539,8 @@ mod tests {
         let text = h.to_text().unwrap();
         assert_eq!(SignedHead::parse("h", &text).unwrap(), h);
         for (from, to) in [
-            ("format: 1", "format: 2"),
+            ("format: 2", "format: 1"),
+            ("revocations-size: 0", "revocations-size: x"),
             ("size: 9", "size: -1"),
             ("origin:", "oragin:"),
             ("root: \"", "root: \"0"),
@@ -1522,6 +1561,8 @@ mod tests {
             origin: "o".into(),
             size: l.size(),
             root: l.root(),
+            revocations_size: 0,
+            revocations_root: empty_root(),
         };
         for i in 30..75 {
             l.append(format!("entry {i}").as_bytes());
@@ -1530,12 +1571,14 @@ mod tests {
             origin: "o".into(),
             size: l.size(),
             root: l.root(),
+            revocations_size: 0,
+            revocations_root: empty_root(),
         };
         let proof = consistency_proof(&l, old.size, new.size).unwrap();
-        assert_eq!(check_update(&old, &new, &proof), Ok(()));
-        assert_eq!(check_update(&new, &new, &[]), Ok(()));
+        assert_eq!(check_update(&old, &new, &proof, &[]), Ok(()));
+        assert_eq!(check_update(&new, &new, &[], &[]), Ok(()));
         // The log shrank.
-        assert!(check_update(&new, &old, &[]).is_err());
+        assert!(check_update(&new, &old, &[], &[]).is_err());
         // The log rewrote entry 7 and grew: no proof it can give verifies against the head the client holds.
         let mut forked = Log::new();
         for i in 0..75u64 {
@@ -1552,16 +1595,18 @@ mod tests {
             origin: "o".into(),
             size: forked.size(),
             root: forked.root(),
+            revocations_size: 0,
+            revocations_root: empty_root(),
         };
         let fproof = consistency_proof(&forked, old.size, fh.size).unwrap();
-        assert!(check_update(&old, &fh, &fproof).is_err());
-        assert!(check_update(&old, &fh, &proof).is_err());
+        assert!(check_update(&old, &fh, &fproof, &[]).is_err());
+        assert!(check_update(&old, &fh, &proof, &[]).is_err());
         // Another log's head is not an update.
         let other = Head {
             origin: "p".into(),
             ..new.clone()
         };
-        assert!(check_update(&old, &other, &proof).is_err());
+        assert!(check_update(&old, &other, &proof, &[]).is_err());
     }
 
     #[test]
@@ -1570,7 +1615,7 @@ mod tests {
         let (log_s, log_k) = key();
         let (w, wk) = key();
         let first = signed(&l, "o", &log_s);
-        let c = witness_cosign(&w, &log_k, None, &[], &first).unwrap();
+        let c = witness_cosign(&w, &log_k, None, &[], &[], &first).unwrap();
         assert_eq!(c.id(), wk);
         let mut cosigned = first.clone();
         cosigned.witnesses.push(c);
@@ -1586,9 +1631,9 @@ mod tests {
         }
         let second = signed(&l, "o", &log_s);
         let proof = consistency_proof(&l, 10, 25).unwrap();
-        assert!(witness_cosign(&w, &log_k, Some(&first.head), &proof, &second).is_ok());
+        assert!(witness_cosign(&w, &log_k, Some(&first.head), &proof, &[], &second).is_ok());
         // Without the proof, with a bad proof, or for a head the log did not sign: no cosignature.
-        assert!(witness_cosign(&w, &log_k, Some(&first.head), &[], &second).is_err());
+        assert!(witness_cosign(&w, &log_k, Some(&first.head), &[], &[], &second).is_err());
         let mut forked = Log::new();
         for i in 0..25u64 {
             forked.append(
@@ -1602,9 +1647,9 @@ mod tests {
         }
         let evil = signed(&forked, "o", &log_s);
         let eproof = consistency_proof(&forked, 10, 25).unwrap();
-        assert!(witness_cosign(&w, &log_k, Some(&first.head), &eproof, &evil).is_err());
+        assert!(witness_cosign(&w, &log_k, Some(&first.head), &eproof, &[], &evil).is_err());
         let (other_log, _) = key();
-        assert!(witness_cosign(&w, &log_k, None, &[], &signed(&l, "o", &other_log)).is_err());
+        assert!(witness_cosign(&w, &log_k, None, &[], &[], &signed(&l, "o", &other_log)).is_err());
     }
 
     #[test]

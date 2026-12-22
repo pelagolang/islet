@@ -4,10 +4,11 @@
 //! transport:
 //!
 //! ```text
-//! registry.yaml                 format: 1, origin: <log name>
+//! registry.yaml                 format: 2, origin: <log name>
 //! head.yaml                     the signed tree head (log signature, witness cosignatures)
 //! tile/<level>/<n>[.p/<w>]      hash tiles          (tlog-tiles layout, src/tlog.rs)
-//! tile/entries/<n>[.p/<w>]      entry tiles: release, yank and revoke entries
+//! tile/entries/<n>[.p/<w>]      entry tiles: release entries
+//! revocations/tile/...          a second log of the same shape, holding yank and revoke entries only
 //! lookup/<key>/<version>        `index: <n>`: where the release entry is in the log
 //! pkg/<key>/<version>/          the package files; pkg/<key>/<version>.sigs/ the publisher's signature
 //! ```
@@ -18,8 +19,9 @@
 //! package checks that the log holds exactly this release (tree hash and signer) with an inclusion proof that
 //! leads to the head's root. It also refuses yanked releases and revoked keys.
 //!
-//! Not here: an HTTP transport (the files are read from a folder), and a lookup of yanks and revocations that
-//! scales (the audit reads every entry; a registry with a billion needs an index).
+//! A client that requires witnesses reads only the second log in full, plus a proof for each package it uses:
+//! its cost follows what was withdrawn, not what was published. The check that no version was released twice is
+//! then the witnesses' ([`Registry::cosign`]). A client that requires no witness reads both logs itself.
 
 use crate::blake3;
 use crate::keys;
@@ -184,6 +186,21 @@ pub fn serve(
     Ok(())
 }
 
+/// Where the yank and revoke log lives below a registry.
+const REVOCATIONS: &str = "revocations/";
+
+/// The files of one of the logs: `prefix` is empty for releases.
+struct Sub<'a> {
+    src: &'a dyn Fetch,
+    prefix: &'static str,
+}
+
+impl Fetch for Sub<'_> {
+    fn get(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.src.get(&format!("{}{path}", self.prefix))
+    }
+}
+
 /// The path of an entry tile or hash tile on disk.
 fn file_of(dir: &Path, tile: &str) -> PathBuf {
     tile.split('/')
@@ -214,11 +231,13 @@ impl Registry {
             origin: origin.to_string(),
             size: 0,
             root: tlog::empty_root(),
+            revocations_size: 0,
+            revocations_root: tlog::empty_root(),
         };
         let signed = SignedHead::sign(head, log_secret)?;
         write(
             &dir.join("registry.yaml"),
-            format!("format: 1\norigin: {}\n", yaml::string(origin)).as_bytes(),
+            format!("format: 2\norigin: {}\n", yaml::string(origin)).as_bytes(),
         )?;
         write(&dir.join("head.yaml"), signed.to_text()?.as_bytes())?;
         Ok(Registry {
@@ -246,32 +265,79 @@ impl Registry {
         read_head(&DirFetch(self.dir.clone()))
     }
 
-    /// The log, rebuilt from its entry tiles and checked against the head's root.
+    /// The release log, rebuilt from its entry tiles and checked against the head's root.
     pub fn log(&self) -> Result<Log, String> {
-        let head = self.head()?;
-        let log = Log::from_entries(read_entries(&DirFetch(self.dir.clone()), head.head.size)?);
-        if log.root() != head.head.root {
+        let head = self.head()?.head;
+        self.log_at("", head.size, &head.root)
+    }
+
+    /// The yank and revoke log.
+    pub fn revocations(&self) -> Result<Log, String> {
+        let head = self.head()?.head;
+        self.log_at(REVOCATIONS, head.revocations_size, &head.revocations_root)
+    }
+
+    fn log_at(&self, prefix: &'static str, size: u64, root: &Hash) -> Result<Log, String> {
+        let dir = DirFetch(self.dir.clone());
+        let src = Sub { src: &dir, prefix };
+        let log = Log::from_entries(read_entries(&src, size)?);
+        if log.root() != *root {
             return Err("the entries on disk do not hash to the head's root".into());
         }
         Ok(log)
     }
 
-    /// Add an entry, rewrite the tiles and sign a new head. Returns the entry's index.
+    /// Add an entry to the log its kind belongs in, rewrite the tiles and sign a new head. Returns the entry's
+    /// index in that log.
     pub fn append(&self, entry: &Entry, log_secret: &[u8; 32]) -> Result<u64, String> {
-        let origin = self.origin()?;
-        let mut log = self.log()?;
+        let mut head = self.head()?.head;
+        head.origin = self.origin()?;
+        let release = matches!(entry, Entry::Release { .. });
+        let (mut log, prefix) = if release {
+            (self.log()?, "")
+        } else {
+            (self.revocations()?, REVOCATIONS)
+        };
         let index = log.append(&entry.to_bytes()?);
         for (path, data) in &log.tile_files().0 {
-            write(&file_of(&self.dir, path), data)?;
+            write(&file_of(&self.dir, &format!("{prefix}{path}")), data)?;
         }
-        let head = Head {
-            origin,
-            size: log.size(),
-            root: log.root(),
-        };
+        if release {
+            (head.size, head.root) = (log.size(), log.root());
+        } else {
+            (head.revocations_size, head.revocations_root) = (log.size(), log.root());
+        }
         let signed = SignedHead::sign(head, log_secret)?;
         write(&self.dir.join("head.yaml"), signed.to_text()?.as_bytes())?;
         Ok(index)
+    }
+
+    /// What a witness reads before it cosigns: each version released once, and each entry in its own log.
+    /// It reads the entries under the very head it is about to sign.
+    fn check_entries(&self, head: &Head) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        let log = self.log_at("", head.size, &head.root)?;
+        for i in 0..log.size() {
+            match Entry::parse(log.entry(i).ok_or("a missing entry")?)? {
+                Entry::Release {
+                    package, version, ..
+                } => {
+                    if !seen.insert((package.clone(), version.clone())) {
+                        return Err(format!("{package}@{version} is released twice"));
+                    }
+                }
+                _ => return Err(format!("release log entry {i} is not a release")),
+            }
+        }
+        let log = self.log_at(REVOCATIONS, head.revocations_size, &head.revocations_root)?;
+        for i in 0..log.size() {
+            match Entry::parse(log.entry(i).ok_or("a missing entry")?)? {
+                Entry::Yank { .. } => {}
+                Entry::Revoke { key, proof } if tlog::revoke_proof_ok(&key, &proof) => {}
+                _ => return Err(format!("revocation log entry {i} does not belong there")),
+            }
+        }
+        Ok(())
     }
 
     /// Publish a package: copy it, sign it with the publisher's key, record the release in the log.
@@ -434,23 +500,20 @@ impl Registry {
             ),
             Err(_) => None,
         };
-        let proof = match &previous {
-            Some(p) if p.head.size <= head.head.size => {
-                let src = DirFetch(self.dir.clone());
-                let tiles = FetchTiles(&src);
-                let th = TileHashes {
-                    tiles: &tiles,
-                    size: head.head.size,
-                };
-                tlog::consistency_proof(&th, p.head.size, head.head.size)?
+        self.check_entries(&head.head)?;
+        let (proof, revocations) = match &previous {
+            Some(p) => {
+                let dir = DirFetch(self.dir.clone());
+                proofs(&dir, &p.head, &head.head)?
             }
-            _ => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
         let cosig = tlog::witness_cosign(
             witness_secret,
             log_key,
             previous.as_ref().map(|p| &p.head),
             &proof,
+            &revocations,
             &head,
         )?;
         if !head.witnesses.iter().any(|w| w.public == cosig.public) {
@@ -467,6 +530,9 @@ fn read_origin(src: &dyn Fetch) -> Result<String, String> {
         .map_err(|_| "registry.yaml is not text".to_string())?;
     let inner = || -> Result<String, PErr> {
         let root = yaml::parse(&text)?;
+        if root.get("format").is_none_or(|n| n.v != Val::Int(2)) {
+            return Err(PErr::new(0, tlog::OLD_FORMAT));
+        }
         match root.get("origin").map(|n| &n.v) {
             Some(Val::Str(s)) => Ok(s.clone()),
             _ => Err(PErr::new(0, "`origin` is missing")),
@@ -507,6 +573,26 @@ fn read_entries_from(src: &dyn Fetch, from: u64, size: u64) -> Result<Vec<Vec<u8
         out.extend(entries.into_iter().skip(skip));
     }
     Ok(out)
+}
+
+/// The consistency proofs from `old` to `new`, for each log that grew from something.
+fn proofs(src: &dyn Fetch, old: &Head, new: &Head) -> Result<(Vec<Hash>, Vec<Hash>), String> {
+    let one = |prefix, old: u64, new: u64| {
+        if old == 0 || old >= new {
+            return Ok(Vec::new());
+        }
+        let sub = Sub { src, prefix };
+        let tiles = FetchTiles(&sub);
+        let th = TileHashes {
+            tiles: &tiles,
+            size: new,
+        };
+        tlog::consistency_proof(&th, old, new)
+    };
+    Ok((
+        one("", old.size, new.size)?,
+        one(REVOCATIONS, old.revocations_size, new.revocations_size)?,
+    ))
 }
 
 /// Hash tiles read from a registry.
@@ -600,7 +686,7 @@ impl Trust {
     }
 }
 
-/// What the whole log says, checked to be the log the head vouches for.
+/// What has been read of the two logs, checked to be what the head vouches for.
 #[derive(Debug, Default)]
 pub struct Audit {
     /// For each release, the (tree, signer) of every entry that names it. More than one is a conflict.
@@ -609,6 +695,9 @@ pub struct Audit {
     pub yanked: BTreeSet<(String, String)>,
     pub revoked: BTreeSet<String>,
     pub entries: u64,
+    /// Entries of the yank and revoke log read so far, and its tree.
+    pub revocation_entries: u64,
+    revocation_frontier: tlog::Frontier,
     /// Every yank entry seen (package, version, signer), kept so later entries can be added to a saved audit.
     yank_entries: Vec<(String, String, String)>,
     /// The tree of leaf hashes so far, so a later audit reads only the new entries.
@@ -616,18 +705,36 @@ pub struct Audit {
 }
 
 impl Audit {
-    fn add(&mut self, index: u64, bytes: &[u8]) -> Result<(), String> {
-        match Entry::parse(bytes).map_err(|e| format!("entry {index}: {e}"))? {
-            Entry::Release {
-                package,
-                version,
-                tree,
-                signer,
-            } => {
-                let v = self.releases.entry((package, version)).or_default();
-                if !v.contains(&(tree.clone(), signer.clone())) {
-                    v.push((tree, signer));
-                }
+    /// Read one entry of the release log.
+    fn add_release(&mut self, index: u64, bytes: &[u8]) -> Result<(), String> {
+        let Entry::Release {
+            package,
+            version,
+            tree,
+            signer,
+        } = Entry::parse(bytes).map_err(|e| format!("entry {index}: {e}"))?
+        else {
+            return Err(format!(
+                "entry {index}: only releases belong in the release log"
+            ));
+        };
+        let v = self.releases.entry((package, version)).or_default();
+        if !v.contains(&(tree.clone(), signer.clone())) {
+            v.push((tree, signer));
+        }
+        self.frontier.push(tlog::leaf_hash(bytes));
+        self.entries += 1;
+        Ok(())
+    }
+
+    /// Read one entry of the yank and revoke log.
+    fn add_revocation(&mut self, index: u64, bytes: &[u8]) -> Result<(), String> {
+        let entry = Entry::parse(bytes).map_err(|e| format!("revocation entry {index}: {e}"))?;
+        match entry {
+            Entry::Release { .. } => {
+                return Err(format!(
+                    "revocation entry {index}: a release does not belong there"
+                ))
             }
             Entry::Yank {
                 package,
@@ -638,15 +745,22 @@ impl Audit {
             Entry::Revoke { key, proof } => {
                 if !crate::tlog::revoke_proof_ok(&key, &proof) {
                     return Err(format!(
-                        "entry {index}: the revoke proof for {key} is not its signature"
+                        "revocation entry {index}: the revoke proof for {key} is not its signature"
                     ));
                 }
                 self.revoked.insert(key);
             }
         }
-        self.frontier.push(tlog::leaf_hash(bytes));
-        self.entries += 1;
+        self.revocation_frontier.push(tlog::leaf_hash(bytes));
+        self.revocation_entries += 1;
         Ok(())
+    }
+
+    /// Did the signer of this release withdraw it?
+    pub fn is_yanked(&self, package: &str, version: &str, signer: &str) -> bool {
+        self.yank_entries
+            .iter()
+            .any(|(p, v, s)| p == package && v == version && s == signer)
     }
 
     /// Work out which releases are yanked: only the release's own signer can withdraw it.
@@ -665,12 +779,22 @@ impl Audit {
 
     /// The saved form, kept in the store: what was learnt from the first `entries` entries.
     fn to_text(&self) -> String {
-        let mut t = format!("islet-audit-v1\nsize: {}\nfrontier:", self.entries);
-        for n in &self.frontier.nodes {
-            t.push(' ');
-            t.push_str(&tlog::hex(n));
+        let mut t = String::from("islet-audit-v2\n");
+        for (size, frontier, names) in [
+            (self.entries, &self.frontier, ("size", "frontier")),
+            (
+                self.revocation_entries,
+                &self.revocation_frontier,
+                ("revocation-size", "revocation-frontier"),
+            ),
+        ] {
+            t.push_str(&format!("{}: {size}\n{}:", names.0, names.1));
+            for n in &frontier.nodes {
+                t.push(' ');
+                t.push_str(&tlog::hex(n));
+            }
+            t.push('\n');
         }
-        t.push('\n');
         for ((p, v), list) in &self.releases {
             for (tree, signer) in list {
                 t.push_str(&format!("release {p} {v} {tree} {signer}\n"));
@@ -688,23 +812,38 @@ impl Audit {
     /// Read a saved audit. Anything odd means the file is ignored and the log read again.
     fn parse(src: &str) -> Option<Audit> {
         let mut lines = src.lines();
-        if lines.next()? != "islet-audit-v1" {
+        if lines.next()? != "islet-audit-v2" {
             return None;
         }
-        let size: u64 = lines.next()?.strip_prefix("size: ")?.parse().ok()?;
-        let nodes = lines.next()?.strip_prefix("frontier:")?;
+        let mut tree = |size_name: &str, frontier_name: &str| -> Option<tlog::Frontier> {
+            let size: u64 = lines
+                .next()?
+                .strip_prefix(size_name)?
+                .strip_prefix(": ")?
+                .parse()
+                .ok()?;
+            let nodes = lines
+                .next()?
+                .strip_prefix(frontier_name)?
+                .strip_prefix(':')?;
+            let mut f = tlog::Frontier {
+                size,
+                ..Default::default()
+            };
+            for h in nodes.split_whitespace() {
+                f.nodes.push(crate::sign::unhex(h)?.try_into().ok()?);
+            }
+            f.fits().then_some(f)
+        };
+        let frontier = tree("size", "frontier")?;
+        let revocation_frontier = tree("revocation-size", "revocation-frontier")?;
         let mut a = Audit {
-            entries: size,
+            entries: frontier.size,
+            revocation_entries: revocation_frontier.size,
+            frontier,
+            revocation_frontier,
             ..Audit::default()
         };
-        a.frontier.size = size;
-        for h in nodes.split_whitespace() {
-            let bytes = crate::sign::unhex(h)?;
-            a.frontier.nodes.push(bytes.try_into().ok()?);
-        }
-        if !a.frontier.fits() {
-            return None;
-        }
         for line in lines {
             let w: Vec<&str> = line.split(' ').collect();
             match w.as_slice() {
@@ -779,19 +918,14 @@ impl Client {
         )?;
         let state = self.state_path();
         if let Ok(src) = fs::read_to_string(&state) {
-            let prev =
-                SignedHead::parse(&state.display().to_string(), &src).map_err(|d| d.to_string())?;
-            let proof = if prev.head.size > 0 && prev.head.size < head.head.size {
-                let tiles = FetchTiles(&*self.src);
-                let th = TileHashes {
-                    tiles: &tiles,
-                    size: head.head.size,
-                };
-                tlog::consistency_proof(&th, prev.head.size, head.head.size)?
-            } else {
-                Vec::new()
-            };
-            tlog::check_update(&prev.head, &head.head, &proof).map_err(|e| {
+            let prev = SignedHead::parse(&state.display().to_string(), &src).map_err(|d| {
+                format!(
+                    "{d}\nif the registry has been made again in the new format, delete {} and run this again",
+                    state.display()
+                )
+            })?;
+            let (proof, revocations) = proofs(&*self.src, &prev.head, &head.head)?;
+            tlog::check_update(&prev.head, &head.head, &proof, &revocations).map_err(|e| {
                 format!(
                     "the registry's log is not an extension of the one seen before ({} entries): {e}",
                     prev.head.size
@@ -808,28 +942,54 @@ impl Client {
             .join(format!("{}.audit", self.trust.origin.replace('/', "_")))
     }
 
-    /// What the whole log says, checked to be the log the head vouches for. The first time every entry is read;
-    /// after that only the entries added since the last audit are, and the root the old and new entries make
-    /// together must be the head's. (Fetching is then proportional to what is new; the saved summary on this
-    /// machine still grows with the log.)
+    /// What a lock must be checked against: every yank and revocation. A client that requires no witness has
+    /// nobody else to tell it a version was released twice, so it reads the releases too.
     pub fn audit(&self, head: &SignedHead) -> Result<Audit, String> {
+        self.read_logs(head, self.trust.need == 0)
+    }
+
+    /// Both logs in full, as a monitor reads them, and for anything that needs the list of releases.
+    pub fn audit_all(&self, head: &SignedHead) -> Result<Audit, String> {
+        self.read_logs(head, true)
+    }
+
+    /// The first time every entry is read; after that only those added since are, and the root the old and new
+    /// entries make together must be the head's.
+    fn read_logs(&self, head: &SignedHead, releases: bool) -> Result<Audit, String> {
+        let h = &head.head;
         let saved = fs::read_to_string(self.audit_path())
             .ok()
             .and_then(|t| Audit::parse(&t))
-            .filter(|a| a.entries <= head.head.size);
+            .filter(|a| a.entries <= h.size && a.revocation_entries <= h.revocations_size);
+        let fresh = saved.is_none();
         let mut a = saved.unwrap_or_default();
-        let from = a.entries;
-        for (k, bytes) in read_entries_from(&*self.src, from, head.head.size)?
+        if releases {
+            let from = a.entries;
+            for (k, bytes) in read_entries_from(&*self.src, from, h.size)?
+                .iter()
+                .enumerate()
+            {
+                a.add_release(from + k as u64, bytes)?;
+            }
+        }
+        let sub = Sub {
+            src: &*self.src,
+            prefix: REVOCATIONS,
+        };
+        let from = a.revocation_entries;
+        for (k, bytes) in read_entries_from(&sub, from, h.revocations_size)?
             .iter()
             .enumerate()
         {
-            a.add(from + k as u64, bytes)?;
+            a.add_revocation(from + k as u64, bytes)?;
         }
-        if a.frontier.root() != head.head.root {
-            // Either the registry rewrote its log, or the saved audit is stale: read everything once to tell.
-            if from > 0 {
+        if (releases && a.frontier.root() != h.root)
+            || a.revocation_frontier.root() != h.revocations_root
+        {
+            // Either the registry rewrote a log, or the saved audit is stale: read everything once to tell.
+            if !fresh {
                 let _ = fs::remove_file(self.audit_path());
-                return self.audit(head);
+                return self.read_logs(head, releases);
             }
             return Err("the entries do not hash to the signed head's root".into());
         }
@@ -1020,7 +1180,7 @@ impl Client {
                     "{id}: the log holds two different releases of this version"
                 ));
             }
-            if audit.yanked.contains(&(p.name.clone(), version.clone())) {
+            if audit.is_yanked(&p.name, &version, &signer) {
                 errors.push(format!("{id}: was yanked by its publisher"));
             }
             if audit.revoked.contains(&signer) {
@@ -1042,7 +1202,7 @@ impl Client {
         let mut notes = vec![format!(
             "checked {} packages against the log of {} entries (head of {} signed by {})",
             lock.packages.len(),
-            audit.entries,
+            head.head.size,
             self.trust.origin,
             self.trust.log_key
         )];
@@ -1116,6 +1276,14 @@ mod tests {
     use crate::lock::Locked;
     use crate::manifest::Version;
 
+    use std::cell::RefCell;
+    struct Counting(DirFetch, std::rc::Rc<RefCell<Vec<String>>>);
+    impl Fetch for Counting {
+        fn get(&self, path: &str) -> Result<Vec<u8>, String> {
+            self.1.borrow_mut().push(path.to_string());
+            self.0.get(path)
+        }
+    }
     struct Env {
         root: PathBuf,
         reg: Registry,
@@ -1339,14 +1507,6 @@ mod tests {
 
     #[test]
     fn a_later_audit_reads_only_the_new_entries() {
-        use std::cell::RefCell;
-        struct Counting(DirFetch, std::rc::Rc<RefCell<Vec<String>>>);
-        impl Fetch for Counting {
-            fn get(&self, path: &str) -> Result<Vec<u8>, String> {
-                self.1.borrow_mut().push(path.to_string());
-                self.0.get(path)
-            }
-        }
         let e = env("incremental");
         let a = sign::generate().unwrap();
         e.trust(&[], 0);
@@ -1382,13 +1542,80 @@ mod tests {
         assert_eq!(entry_tiles.len(), 1, "{entry_tiles:?}");
         let _ = fs::remove_file(c.audit_path());
         let scratch = c.audit(&head).unwrap();
-        assert_eq!(inc.entries, 304);
+        assert_eq!((inc.entries, inc.revocation_entries), (303, 1));
         assert_eq!(inc.releases, scratch.releases);
         assert_eq!(inc.revoked, scratch.revoked);
         assert!(inc.revoked.contains(&id(&a)));
         // A saved audit from a different log is not believed: the root will not match, so it reads everything.
         fs::write(c.audit_path(), "garbage").unwrap();
         assert!(c.audit(&head).is_ok());
+    }
+
+    #[test]
+    fn a_witnessed_client_reads_no_releases_it_does_not_use() {
+        let e = env("witnessed");
+        let (a, w) = (sign::generate().unwrap(), sign::generate().unwrap());
+        e.trust(&[id(&w)], 1);
+        for i in 0..5 {
+            e.publish("json", &format!("1.{i}.0"), "x", &a).unwrap();
+        }
+        e.reg.yank("json", "1.2.0", &a, &e.log_secret).unwrap();
+        e.reg.cosign(&e.store, &w, &e.log_id).unwrap();
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let mut c = e.client().unwrap();
+        c.src = Box::new(Counting(DirFetch(e.reg.dir.clone()), seen.clone()));
+        let head = c.check_head().unwrap();
+        let audit = c.audit(&head).unwrap();
+        assert!(
+            !seen.borrow().iter().any(|p| p.starts_with("tile/")),
+            "{:?}",
+            seen.borrow()
+        );
+        assert!(audit.releases.is_empty());
+        assert!(audit.is_yanked("json", "1.2.0", &id(&a)));
+        let err = c
+            .check_lock(
+                &head,
+                &audit,
+                &e.lock(&[("json", "1.2.0", Some(id(&a)))]),
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("yanked"), "{err}");
+    }
+
+    #[test]
+    fn a_witness_refuses_a_version_released_twice_and_a_misplaced_entry() {
+        let e = env("twice");
+        let (a, w) = (sign::generate().unwrap(), sign::generate().unwrap());
+        e.publish("json", "1.0.0", "x", &a).unwrap();
+        e.reg.cosign(&e.store, &w, &e.log_id).unwrap();
+        // A dishonest registry appends a second release of the same version itself.
+        e.reg
+            .append(
+                &Entry::Release {
+                    package: "json".into(),
+                    version: "1.0.0".into(),
+                    tree: "0".repeat(64),
+                    signer: id(&a),
+                },
+                &e.log_secret,
+            )
+            .unwrap();
+        let err = e.reg.cosign(&e.store, &w, &e.log_id).unwrap_err();
+        assert!(err.contains("released twice"), "{err}");
+    }
+
+    #[test]
+    fn a_format_1_registry_is_named_as_too_old() {
+        let e = env("old");
+        fs::write(
+            e.reg.dir.join("registry.yaml"),
+            "format: 1\norigin: registry.test\n",
+        )
+        .unwrap();
+        let err = e.reg.origin().unwrap_err();
+        assert!(err.contains("format 2"), "{err}");
     }
 
     #[test]
@@ -1523,7 +1750,7 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("yanked"), "{err}");
         // Nothing was deleted: the entry is still in the log and the package is still there.
-        assert_eq!(head.head.size, 3);
+        assert_eq!((head.head.size, head.head.revocations_size), (2, 1));
         assert!(e.reg.pkg_root().join("json/1.5.0.tree").is_file());
         // A revoked key: refused for a new pin, warned about where it is pinned already.
         e.reg.revoke(&id(&b), None, &e.log_secret).unwrap();

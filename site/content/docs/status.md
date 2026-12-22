@@ -25,5 +25,4 @@ This page is the one place that says what is real. Anywhere else, a feature with
 
 - Building the C sources listed in `islet.yaml`. The compiler first needs a way to be told where a built library is.
 - A public registry. Hosting is undecided; until it exists, packages come from a folder or a registry you run yourself.
-- A lookup of yanks and revocations that scales to a very large registry without reading every log entry.
 - A first tagged release of `islet`. The release workflow is ready (see [Install](./getting-started/install.md)).

@@ -776,7 +776,7 @@ fn update_command(dir: &str, rest: &[&str]) -> Result<(), String> {
         Some(r) => {
             let c = registry::Client::open(r, store.root())?;
             let head = c.check_head()?;
-            let audit = c.audit(&head)?;
+            let audit = c.audit_all(&head)?;
             Some((c, head, audit))
         }
         None => None,
@@ -890,7 +890,7 @@ fn audit_command(dir: &str, location: &str) -> Result<(), String> {
     let store = open_store(dir)?;
     let c = registry::Client::open(location, store.root())?;
     let head = c.check_head()?;
-    let audit = c.audit(&head)?;
+    let audit = c.audit_all(&head)?;
     for note in c.check_lock(&head, &audit, &l, Some(&l))? {
         println!("{note}");
     }
@@ -920,7 +920,7 @@ fn search_command(rest: &[&str]) -> Result<(), String> {
             let store = open_store(".")?;
             let c = registry::Client::open(location, store.root())?;
             let head = c.check_head()?;
-            let audit = c.audit(&head)?;
+            let audit = c.audit_all(&head)?;
             let mut found = std::collections::BTreeMap::new();
             for k in audit.releases.keys().filter(|k| !audit.yanked.contains(k)) {
                 if let Some(v) = manifest::Version::parse(&k.1) {
@@ -1138,7 +1138,7 @@ fn registry_command(sub: &str, location: &str, rest: &[&str]) -> Result<(), Stri
             }
             let c = registry::Client::open(location, &sroot)?;
             let head = c.check_head()?;
-            let a = c.audit(&head)?;
+            let a = c.audit_all(&head)?;
             println!(
                 "ok `{}`: {} entries, root {}, {} witness cosignatures, {} releases, {} yanked, {} keys revoked",
                 head.head.origin,
