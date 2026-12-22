@@ -45,9 +45,26 @@ A key is a package name with an optional major path (`json`, `json/v2`). The val
 | --- | --- |
 | `version` | The minimum version, resolved by [minimal version selection](../concepts/resolution.md). |
 | `from: monorepo` | Take the version from the workspace's shared table. See [`monorepo.yaml`](./monorepo-yaml.md). |
-| `package` | The real package name, when the key is a local alias. |
-| `target` | Only fetch and build for this target name. |
-| `git` | A private or unpublished source. Hashed on fetch. |
+| `package` | The real package name, when the key is a local alias. You then import it by the key. |
+| `target` | Only fetch and build for this target name. `islet install --target <name>` picks the target; the default is the system you are on (`linux`, `windows`, `macos`). |
+| `git` | A repository to take the package from, instead of an index. See below. |
+
+```yaml
+dependencies:
+  fast-json:
+    package: json
+    version: 1.0.0
+  tool:
+    version: 0.3.0
+    git: "https://example.com/tool.git"
+  epoll:
+    version: 1.0.0
+    target: linux
+```
+
+## Git sources
+
+The version names a tag: `v0.3.0`, or `0.3.0`. The repository's root holds the package's `islet.yaml`. `islet` runs your system's `git` (over `https`, `ssh`, `git` or `file`), and `islet.lock` records the hash of the files, so a tag that is moved later makes `islet install` fail. Submodules are not fetched. Git packages are not signed, and a package published to a registry cannot depend on one. A package name comes from one place in a workspace: either an index or one repository.
 
 ## `generate` (root project only)
 
@@ -55,4 +72,4 @@ Generators run only through `islet regen`, which is [planned](../status.md), and
 
 ## `c`
 
-C inputs for bindings, resolved by the tool and never by a script: `sources` (files) and `system` (system libraries).
+C inputs for bindings: `sources` (files) and `system` (system libraries). `islet check` reads them, but **building them is [planned](../status.md)**. A system library can be used today by naming it in the source with `@link("name")`.

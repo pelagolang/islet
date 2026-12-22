@@ -217,7 +217,11 @@ pub fn apply(
             ],
             &p.name,
         );
-        let declared = idx.publisher(&p.name, &p.version);
+        // A git source is not the index's release of the same name.
+        let declared = match p.git {
+            None => idx.publisher(&p.name, &p.version),
+            Some(_) => None,
+        };
         match decide(
             &p.name,
             declared.as_deref(),
@@ -389,6 +393,9 @@ mod tests {
                 version: Version::parse(v).unwrap(),
                 hash: TREE.into(),
                 signer: None,
+                git: None,
+                aliases: Default::default(),
+                targets: Default::default(),
                 dependencies: vec![],
             });
         }
@@ -416,6 +423,9 @@ mod tests {
                 version: v.clone(),
                 hash: h.into(),
                 signer: None,
+                git: None,
+                aliases: Default::default(),
+                targets: Default::default(),
                 dependencies: vec![],
             }],
             ..Lock::default()

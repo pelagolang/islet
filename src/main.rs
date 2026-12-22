@@ -2,6 +2,7 @@
 
 mod blake3;
 mod edit;
+mod git;
 mod install;
 mod keys;
 mod lock;
@@ -70,8 +71,9 @@ usage:
                                    sign a package folder; kept in the store's sigs/ unless --out
   islet verify <dir> [--sig <file>] [--signer <id>]
                                    check the signatures for a package folder
-  islet install <dir> [--index <dir>] [--registry <dir-or-address>]
+  islet install <dir> [--index <dir>] [--registry <dir-or-address>] [--target <name>]
                                    store and link every locked package under deps/, write deps/map.yaml
+                                   (--target: what you build for; default: this system)
   islet tree <dir>                 print each member's dependencies from the islet.lock
 
 Packages come from the folder given by --index or ISLET_INDEX: <index>/<name>[/vN]/<version>/ holds one package.
@@ -247,7 +249,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 None => &idx,
             };
-            let mut lock = resolve::resolve_workspace(&members, &root, resolver)?;
+            let sources = resolve::WithGit {
+                index: resolver,
+                store_root: store.root(),
+            };
+            let mut lock = resolve::resolve_workspace(&members, &root, &sources)?;
             let file = dir.join("islet.lock");
             let previous = match std::fs::read_to_string(&file) {
                 Ok(src) => Some(
@@ -541,9 +547,11 @@ fn run(args: &[String]) -> Result<(), String> {
         ["install", dir, rest @ ..] => {
             let mut index: Option<String> = std::env::var("ISLET_INDEX").ok();
             let mut registry_loc: Option<String> = None;
+            let mut target = std::env::consts::OS.to_string();
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match *a {
+                    "--target" => target = it.next().ok_or("--target needs a name")?.to_string(),
                     "--index" => {
                         index = Some(it.next().ok_or("--index needs a folder")?.to_string())
                     }
@@ -566,7 +574,10 @@ fn run(args: &[String]) -> Result<(), String> {
             if let Some(loc) = &registry_loc {
                 // Fetch what the lock names: each file is checked against the hashes in the lock before it is kept.
                 let c = registry::Client::open(loc, store.root())?;
-                for p in &l.packages {
+                let want = install::wanted(&l, &target);
+                for p in l.packages.iter().filter(|p| {
+                    p.git.is_none() && want.contains(&format!("{}@{}", p.name, p.version))
+                }) {
                     c.fetch_package(
                         &p.name,
                         &p.version.to_string(),
@@ -579,10 +590,10 @@ fn run(args: &[String]) -> Result<(), String> {
             let idx = resolve::DirIndex {
                 root: PathBuf::from(index.unwrap_or_default()),
             };
-            let r = install::install(Path::new(dir), &l, &idx, &store)?;
+            let r = install::install(Path::new(dir), &l, &idx, &store, &target)?;
             println!(
                 "installed {} packages ({} newly stored, {} linked) into {}",
-                l.packages.len(),
+                install::wanted(&l, &target).len(),
                 r.stored,
                 r.linked,
                 Path::new(dir).join("deps").display()
