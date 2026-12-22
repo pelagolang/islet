@@ -10,9 +10,9 @@
 The package manager for [Pelago](https://github.com/pelagolang/pelago). The command is `islet`. Documentation: <https://pelagolang.github.io/islet/>.
 
 Status: early, and usable from a folder. Built: the store, `islet.yaml` / `monorepo.yaml` / `islet.lock`, minimal version
-selection, `islet add`, `remove`, `lock`, `install` and `tree`, Ed25519 signing with signer pins, and a registry with a
-transparency log, served from a folder or over HTTP. Not built: a public registry, `islet update`, `islet regen` and
-`publish`/`audit`/`search`. The design, signing model and milestones are kept in a private planning repository.
+selection, `islet add`, `remove`, `lock`, `install`, `tree`,
+`update`, `regen`, `publish`, `audit` and `search`, Ed25519 signing with signer pins, and a registry with a
+transparency log, served from a folder or over HTTP. Not built: a public registry. The design, signing model and milestones are kept in a private planning repository.
 
 ## What it is
 

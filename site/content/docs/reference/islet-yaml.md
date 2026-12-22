@@ -68,7 +68,19 @@ The version names a tag: `v0.3.0`, or `0.3.0`. The repository's root holds the p
 
 ## `generate` (root project only)
 
-Generators run only through `islet regen`, which is [planned](../status.md), and never for a dependency. Each has `tool`, optional `args`, and non-empty `inputs` and `outputs`.
+Generators run only through `islet regen`, and never for a dependency: a package ships the files its generators wrote. Each has `tool`, optional `args`, and non-empty `inputs` and `outputs` (paths inside the project).
+
+```yaml
+generate:
+  table:
+    tool: tools/table.pel
+    inputs:
+      - table.def
+    outputs:
+      - src/table.pel
+```
+
+A `tool` ending in `.pel` runs with `pelago run`; one containing `/` is a program in the project; a bare name is found on `PATH`. `islet.lock` pins a hash of the tool, arguments, inputs and outputs, and the store keeps the outputs, so unchanged inputs are not generated twice. A tool from `PATH` is known by name only, so use `--force` after upgrading it. `islet regen --check` runs nothing and fails if an input or output has changed, which is the form for CI.
 
 ## `c`
 

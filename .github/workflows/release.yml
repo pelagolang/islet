@@ -1,0 +1,62 @@
+# A pushed `v*` tag builds islet for every target and publishes the files with their SHA-256 sums.
+# A manual run builds the same files without publishing them.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: ubuntu-22.04-arm, name: linux-aarch64 }
+          - { os: windows-latest, name: windows-x86_64 }
+          - { os: windows-11-arm, name: windows-aarch64 }
+          - { os: macos-15-intel, name: macos-x86_64 }
+          - { os: macos-latest, name: macos-aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+      - name: Archive
+        shell: bash
+        run: |
+          mkdir -p dist "islet-${{ matrix.name }}"
+          cp target/release/islet* LICENSE-MIT LICENSE-APACHE README.md "islet-${{ matrix.name }}/"
+          rm -f "islet-${{ matrix.name }}/islet.d"
+          if [[ "${{ runner.os }}" == Windows ]]; then
+            7z a "dist/islet-${{ matrix.name }}.zip" "islet-${{ matrix.name }}"
+          else
+            tar -czf "dist/islet-${{ matrix.name }}.tar.gz" "islet-${{ matrix.name }}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.name }}
+          path: dist/*
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum islet-* > SHA256SUMS
+      - name: Create the release
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "islet ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag

@@ -7,13 +7,16 @@ mod install;
 mod keys;
 mod lock;
 mod manifest;
+mod regen;
 mod registry;
 mod resolve;
+mod search;
 mod sign;
 mod store;
 #[allow(dead_code)] // a library until the local registry (S-4) uses it
 mod tlog;
 mod trust;
+mod update;
 mod yaml;
 
 use std::path::{Path, PathBuf};
@@ -74,6 +77,19 @@ usage:
   islet install <dir> [--index <dir>] [--registry <dir-or-address>] [--target <name>]
                                    store and link every locked package under deps/, write deps/map.yaml
                                    (--target: what you build for; default: this system)
+  islet update <dir> [<name>[/vN]] [--index <dir>] [--registry <dir-or-address>] [--dry-run] [--breaking]
+                                   raise requirements to newer releases whose public interface only grew
+                                   (needs `pelago` on PATH, or PELAGO set to it)
+  islet regen <dir> [--check] [--force]
+                                   run the generators in <dir>/islet.yaml and pin what they wrote
+                                   (--check: run nothing, fail if an output or input has changed)
+  islet publish <package-dir> --registry <dir> --key <id> --log-key <id>
+                                   the same as `islet registry publish`
+  islet audit <dir> --registry <dir-or-address>
+                                   check the locked packages against the registry's log: withdrawn, revoked
+                                   or changed
+  islet search [<text>] [--index <dir>] [--registry <dir-or-address>]
+                                   the packages whose name holds <text>, with their newest version
   islet tree <dir>                 print each member's dependencies from the islet.lock
 
 Packages come from the folder given by --index or ISLET_INDEX: <index>/<name>[/vN]/<version>/ holds one package.
@@ -262,6 +278,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 ),
                 Err(_) => None,
             };
+            // What `regen` pinned is not resolution's to drop.
+            if let Some(p) = &previous {
+                lock.generated = p.generated.clone();
+            }
             let notes = trust::apply(
                 &mut lock,
                 previous.as_ref(),
@@ -600,6 +620,49 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        ["regen", dir, rest @ ..] => {
+            let (mut check, mut force) = (false, false);
+            for a in rest {
+                match *a {
+                    "--check" => check = true,
+                    "--force" => force = true,
+                    _ => return Err(USAGE.to_string()),
+                }
+            }
+            let project = Path::new(dir);
+            let file = project.join("islet.yaml");
+            let shown = file.display().to_string();
+            let src = std::fs::read_to_string(&file).map_err(|e| format!("{shown}: {e}"))?;
+            let m = manifest::parse_manifest(&shown, &src).map_err(|d| d.to_string())?;
+            let lock_file = project.join("islet.lock");
+            let mut l = match std::fs::read_to_string(&lock_file) {
+                Ok(src) => lock::parse_lock(&lock_file.display().to_string(), &src)
+                    .map_err(|d| d.to_string())?,
+                Err(_) => lock::Lock::default(),
+            };
+            if check {
+                regen::check(project, &m.generate, &l.generated)?;
+                println!("ok: {} generators", m.generate.len());
+                return Ok(());
+            }
+            let store = open(dir)?;
+            let (pins, notes) = regen::regen(project, &m.generate, &l.generated, &store, force)?;
+            for n in &notes {
+                println!("{n}");
+            }
+            if pins != l.generated {
+                l.generated = pins;
+                std::fs::write(&lock_file, l.to_text())
+                    .map_err(|e| format!("{}: {e}", lock_file.display()))?;
+            }
+            Ok(())
+        }
+        ["update", dir, rest @ ..] => update_command(dir, rest),
+        ["publish", package, "--registry", dir, rest @ ..] => {
+            registry_command("publish", dir, &[&[*package], rest].concat())
+        }
+        ["audit", dir, "--registry", location] => audit_command(dir, location),
+        ["search", rest @ ..] => search_command(rest),
         ["tree", dir] => {
             let file = Path::new(dir).join("islet.lock");
             let shown = file.display().to_string();
@@ -667,6 +730,217 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => Err(USAGE.to_string()),
     }
+}
+
+/// Raise the requirements in `<dir>/monorepo.yaml`, or in its `islet.yaml` when there is no workspace file.
+fn update_command(dir: &str, rest: &[&str]) -> Result<(), String> {
+    let mut index: Option<String> = std::env::var("ISLET_INDEX").ok();
+    let mut registry_loc: Option<&str> = None;
+    let mut only: Option<&str> = None;
+    let (mut dry, mut breaking) = (false, false);
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--index" => index = Some(it.next().ok_or("--index needs a folder")?.to_string()),
+            "--registry" => {
+                registry_loc = Some(it.next().ok_or("--registry needs a folder or address")?)
+            }
+            "--dry-run" => dry = true,
+            "--breaking" => breaking = true,
+            a if only.is_none() && manifest::is_dep_key(a) => only = Some(a),
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    let shared = Path::new(dir).join("monorepo.yaml");
+    let file = if shared.is_file() {
+        shared.clone()
+    } else {
+        Path::new(dir).join("islet.yaml")
+    };
+    let shown = file.display().to_string();
+    let mut src = std::fs::read_to_string(&file).map_err(|e| format!("{shown}: {e}"))?;
+    let deps = if shared.is_file() {
+        manifest::parse_monorepo(&shown, &src)
+            .map_err(|d| d.to_string())?
+            .dependencies
+    } else {
+        manifest::parse_manifest(&shown, &src)
+            .map_err(|d| d.to_string())?
+            .dependencies
+    };
+    if only.is_some_and(|k| !deps.iter().any(|d| d.key == k)) {
+        return Err(format!("`{}` is not in {shown}", only.unwrap_or_default()));
+    }
+    let store = open_store(dir)?;
+    let remote = match registry_loc {
+        Some(r) => {
+            let c = registry::Client::open(r, store.root())?;
+            let head = c.check_head()?;
+            let audit = c.audit(&head)?;
+            Some((c, head, audit))
+        }
+        None => None,
+    };
+    let mut changed = 0;
+    for d in &deps {
+        let manifest::DepSpec::Req(r) = &d.spec else {
+            continue;
+        };
+        if only.is_some_and(|k| k != d.key) {
+            continue;
+        }
+        if r.git.is_some() {
+            println!("{}: from git; change its version by hand", d.key);
+            continue;
+        }
+        let need = resolve::Need::new(&d.key, r)?;
+        let newer = |v: &manifest::Version| {
+            *v > r.version
+                && resolve::check_major(&need.key, v).is_ok()
+                // Majors 0 and 1 share a key, but 1.0.0 need not keep what 0.x had.
+                && v.major == r.version.major
+                && (v.pre.is_none() || r.version.pre.is_some())
+        };
+        let (best, old_dir, new_dir) = match &remote {
+            Some((c, head, audit)) => {
+                let best = audit
+                    .releases
+                    .keys()
+                    .filter(|k| k.0 == need.key && !audit.yanked.contains(k))
+                    .filter_map(|k| manifest::Version::parse(&k.1))
+                    .filter(newer)
+                    .max();
+                let Some(best) = best else {
+                    continue;
+                };
+                let idx = registry::RemoteIndex::new(c, head);
+                resolve::Index::entry(&idx, &need.key, &r.version)?;
+                resolve::Index::entry(&idx, &need.key, &best)?;
+                let cache = idx.cache;
+                let dirs = (
+                    cache.dir_of(&need.key, &r.version),
+                    cache.dir_of(&need.key, &best),
+                );
+                (best, dirs.0, dirs.1)
+            }
+            None => {
+                let idx = resolve::DirIndex {
+                    root: PathBuf::from(
+                        index
+                            .as_deref()
+                            .ok_or("update needs --index or --registry")?,
+                    ),
+                };
+                let best = std::fs::read_dir(idx.root.join(&need.key))
+                    .map_err(|_| format!("`{}` is not in {}", need.key, idx.root.display()))?
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| manifest::Version::parse(&e.file_name().to_string_lossy()))
+                    .filter(newer)
+                    .max();
+                let Some(best) = best else {
+                    continue;
+                };
+                let dirs = (
+                    idx.dir_of(&need.key, &r.version),
+                    idx.dir_of(&need.key, &best),
+                );
+                (best, dirs.0, dirs.1)
+            }
+        };
+        let diff = update::compare(&old_dir, &new_dir)?;
+        if !diff.gone.is_empty() && !breaking {
+            println!(
+                "{}: {} -> {best} held back: {} declarations changed or gone (--breaking takes it)",
+                d.key,
+                r.version,
+                diff.gone.len()
+            );
+            for line in &diff.gone {
+                println!("  - {line}");
+            }
+            continue;
+        }
+        println!(
+            "{}: {} -> {best} ({} declarations added, {} changed or gone)",
+            d.key,
+            r.version,
+            diff.added,
+            diff.gone.len()
+        );
+        src = edit::set_version(&src, &d.key, &best.to_string())?;
+        changed += 1;
+    }
+    if changed == 0 {
+        println!("nothing to change in {shown}");
+    } else if dry {
+        println!("{changed} requirements would change (--dry-run)");
+    } else {
+        std::fs::write(&file, &src).map_err(|e| format!("{shown}: {e}"))?;
+        println!("updated {shown}; run `islet lock {dir}` next");
+    }
+    Ok(())
+}
+
+/// Is anything in `<dir>/islet.lock` withdrawn, signed by a revoked key, or not what the registry's log records?
+fn audit_command(dir: &str, location: &str) -> Result<(), String> {
+    let file = Path::new(dir).join("islet.lock");
+    let shown = file.display().to_string();
+    let src = std::fs::read_to_string(&file).map_err(|e| format!("{shown}: {e}"))?;
+    let l = lock::parse_lock(&shown, &src).map_err(|d| d.to_string())?;
+    let store = open_store(dir)?;
+    let c = registry::Client::open(location, store.root())?;
+    let head = c.check_head()?;
+    let audit = c.audit(&head)?;
+    for note in c.check_lock(&head, &audit, &l, Some(&l))? {
+        println!("{note}");
+    }
+    for p in l.packages.iter().filter(|p| p.git.is_some()) {
+        println!("not checked: {}@{} comes from git", p.name, p.version);
+    }
+    Ok(())
+}
+
+fn search_command(rest: &[&str]) -> Result<(), String> {
+    let mut index: Option<String> = std::env::var("ISLET_INDEX").ok();
+    let mut registry_loc: Option<&str> = None;
+    let mut term = "";
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--index" => index = Some(it.next().ok_or("--index needs a folder")?.to_string()),
+            "--registry" => {
+                registry_loc = Some(it.next().ok_or("--registry needs a folder or address")?)
+            }
+            a if term.is_empty() && !a.starts_with('-') => term = a,
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    let found = match registry_loc {
+        Some(location) => {
+            let store = open_store(".")?;
+            let c = registry::Client::open(location, store.root())?;
+            let head = c.check_head()?;
+            let audit = c.audit(&head)?;
+            let mut found = std::collections::BTreeMap::new();
+            for k in audit.releases.keys().filter(|k| !audit.yanked.contains(k)) {
+                if let Some(v) = manifest::Version::parse(&k.1) {
+                    search::newest(&mut found, k.0.clone(), v);
+                }
+            }
+            found
+        }
+        None => search::folder(Path::new(
+            &index.ok_or("search needs --index or --registry")?,
+        ))?,
+    };
+    for (key, version) in found.iter().filter(|(k, _)| k.contains(term)) {
+        println!("{key} {version}");
+    }
+    Ok(())
+}
+
+fn open_store(near: &str) -> Result<Store, String> {
+    Store::for_project(Path::new(near)).map_err(|e| e.to_string())
 }
 
 /// Read the workspace at `dir`: its `monorepo.yaml` and every member, or the single project with an `islet.yaml`.

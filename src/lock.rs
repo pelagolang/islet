@@ -88,8 +88,19 @@ impl Locked {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generated {
+    pub name: String,
+    /// Hash of the tool, arguments, inputs and output names.
+    pub key: String,
+    /// Each output and the hash of its contents.
+    pub outputs: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Lock {
+    /// What `islet regen` wrote, by generator name.
+    pub generated: Vec<Generated>,
     pub catalog: Vec<(String, Version)>,
     pub members: Vec<Member>,
     pub packages: Vec<Locked>,
@@ -205,6 +216,27 @@ impl Lock {
                 }
             }
         }
+        if !self.generated.is_empty() {
+            out.push_str("\ngenerated:\n");
+            let mut gs: Vec<&Generated> = self.generated.iter().collect();
+            gs.sort_by(|a, b| a.name.cmp(&b.name));
+            for g in gs {
+                out.push_str(&format!(
+                    "  {}:\n    key: {}\n    outputs:\n",
+                    yaml::string(&g.name),
+                    yaml::quoted(&g.key)
+                ));
+                let mut os = g.outputs.clone();
+                os.sort();
+                for (path, hash) in os {
+                    out.push_str(&format!(
+                        "      {}: {}\n",
+                        yaml::string(&path),
+                        yaml::quoted(&hash)
+                    ));
+                }
+            }
+        }
         out
     }
 }
@@ -267,7 +299,7 @@ pub fn parse_lock(file: &str, src: &str) -> Result<Lock, Diag> {
         }
         only(
             &root,
-            &["format", "catalog", "members", "packages"],
+            &["format", "catalog", "members", "packages", "generated"],
             "the lock",
         )?;
         let mut lock = Lock::default();
@@ -374,6 +406,26 @@ pub fn parse_lock(file: &str, src: &str) -> Result<Lock, Diag> {
                     });
                 }
                 lock.members.push(member);
+            }
+        }
+
+        if let Some(gn) = root.get("generated") {
+            for e in &mapping(gn, "`generated`")?.entries {
+                let t = mapping(&e.node, "a generated entry")?;
+                only(t, &["key", "outputs"], "a generated entry")?;
+                let part = |k: &str| {
+                    t.get(k)
+                        .ok_or_else(|| PErr::new(e.node.at, format!("`{}` needs `{k}`", e.key)))
+                };
+                let mut outputs = Vec::new();
+                for o in &mapping(part("outputs")?, "`outputs`")?.entries {
+                    outputs.push((o.key.clone(), string(&o.node, "a hash")?));
+                }
+                lock.generated.push(Generated {
+                    name: e.key.clone(),
+                    key: string(part("key")?, "`key`")?,
+                    outputs,
+                });
             }
         }
 
@@ -586,6 +638,7 @@ mod tests {
 
     fn sample() -> Lock {
         Lock {
+            generated: Vec::new(),
             catalog: vec![
                 ("uart".into(), v("0.3.0")),
                 ("json".into(), v("1.5.0")),
@@ -720,6 +773,7 @@ packages:
     #[test]
     fn a_single_package_lock_and_the_empty_lock() {
         let text = Lock {
+            generated: Vec::new(),
             catalog: vec![],
             members: vec![Member {
                 path: ".".into(),
