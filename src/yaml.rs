@@ -442,7 +442,7 @@ fn split_key(text: &str, at: usize) -> R<(String, usize)> {
             if key.is_empty() {
                 return Err(PErr::new(at, "expected a key before `:`"));
             }
-            if "[{&*!|>%@`".contains(&key[..1]) {
+            if key.starts_with(|c| "[{&*!|>%@`".contains(c)) {
                 return Err(PErr::new(
                     at,
                     "a key cannot start with that character; quote it",
@@ -789,14 +789,20 @@ mod tests {
     }
 
     #[test]
+    fn a_key_may_start_with_a_letter_of_several_bytes() {
+        let t = parse("é: 1\n").unwrap();
+        assert_eq!(get(&t, "é"), &Val::Int(1));
+    }
+
+    #[test]
     fn never_panics_on_garbage() {
         let mut seed = 0x1234_5678u32;
-        let alphabet = b"[]{}:\"'-#\\ \n\n  abc019&*!|>~.,@%\t";
+        let alphabet: Vec<char> = "[]{}:\"'-#\\ \n\n  abc019&*!|>~.,@%\té€".chars().collect();
         for _ in 0..4000 {
             let mut s = String::new();
             for _ in 0..(seed % 50) {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                s.push(alphabet[(seed >> 16) as usize % alphabet.len()] as char);
+                s.push(alphabet[(seed >> 16) as usize % alphabet.len()]);
             }
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             let _ = parse(&s);
