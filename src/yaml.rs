@@ -168,7 +168,7 @@ fn looks_numeric(s: &str) -> bool {
     if !(c.is_ascii_digit() || c == '.') {
         return false;
     }
-    if t.len() > 2 && matches!(&t[..2], "0x" | "0o" | "0b") {
+    if t.len() > 2 && ["0x", "0o", "0b"].iter().any(|p| t.starts_with(p)) {
         return true;
     }
     if t.eq_ignore_ascii_case(".inf") || t.eq_ignore_ascii_case(".nan") {
@@ -442,7 +442,7 @@ fn split_key(text: &str, at: usize) -> R<(String, usize)> {
             if key.is_empty() {
                 return Err(PErr::new(at, "expected a key before `:`"));
             }
-            if "[{&*!|>%@`".contains(&key[..1]) {
+            if key.starts_with(|c| "[{&*!|>%@`".contains(c)) {
                 return Err(PErr::new(
                     at,
                     "a key cannot start with that character; quote it",
@@ -789,14 +789,21 @@ mod tests {
     }
 
     #[test]
+    fn a_key_may_start_with_a_letter_of_several_bytes() {
+        let t = parse("é: 1\nb: 1é\n").unwrap();
+        assert_eq!(get(&t, "é"), &Val::Int(1));
+        assert_eq!(get(&t, "b"), &Val::Str("1é".into()));
+    }
+
+    #[test]
     fn never_panics_on_garbage() {
         let mut seed = 0x1234_5678u32;
-        let alphabet = b"[]{}:\"'-#\\ \n\n  abc019&*!|>~.,@%\t";
+        let alphabet: Vec<char> = "[]{}:\"'-#\\ \n\n  abc019&*!|>~.,@%\té€".chars().collect();
         for _ in 0..4000 {
             let mut s = String::new();
             for _ in 0..(seed % 50) {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                s.push(alphabet[(seed >> 16) as usize % alphabet.len()] as char);
+                s.push(alphabet[(seed >> 16) as usize % alphabet.len()]);
             }
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             let _ = parse(&s);

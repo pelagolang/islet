@@ -34,3 +34,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # The monorepo commands against the compiler as it is today, on each system.
+      - uses: actions/checkout@v4
+        with:
+          repository: pelagolang/pelago
+          path: target/pelago-src
+      - run: cargo build --manifest-path target/pelago-src/Cargo.toml --bin pelago
+      - run: cargo test --test real_compiler
+        env:
+          ISLET_REAL_PELAGO: ${{ github.workspace }}/target/pelago-src/target/debug/pelago${{ runner.os == 'Windows' && '.exe' || '' }}

@@ -25,6 +25,8 @@ description: Every islet command, grouped.
 | Command | Effect |
 | --- | --- |
 | `islet publish <package-dir> --registry <dir> --key <id> --log-key <id>` | The same as `registry publish`. |
+| `islet run check\|test\|build <dir> [<member>...] [--force]` | Do a task for every member of a workspace, skipping what is cached. See [monorepo.yaml](./monorepo-yaml.md). |
+| `islet affected <dir> --base <revision>` | The members a change since a git revision can affect. |
 | `islet audit <dir> --registry <dir-or-address>` | Fail if a locked package was withdrawn, its key revoked, or it is not what the log records. |
 | `islet search [<text>] [--index <dir>] [--registry <dir-or-address>]` | Packages whose name holds the text, with their newest version. |
 
