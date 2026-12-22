@@ -94,6 +94,8 @@ c:
     - m
 ```
 
-`islet install` builds the sources of each package into one shared library in `deps/lib`, named after the package (`json/v2` becomes `json-v2`). The package's code declares `@link("json-v2")`, and you build the program with `--lib-path=deps/lib`. A built program needs the library with it: keep it beside the program.
+`islet install` builds the sources of each package into one static library in `deps/lib`, named after the package (`json/v2` becomes `json-v2`). The package's code declares `@link("json-v2")`, and you build the program with `--lib-path=deps/lib`. The compiler links the library into the program, so the program is one file.
+
+A package that lists `system` libraries is built as a shared library instead, which must stay beside the program. The compiler cannot yet link C that uses thread-local storage or constructors: set `ISLET_C_SHARED=1` when installing to build shared libraries for every package. The static build needs `ar` as well as the C compiler (set `AR` to choose another).
 
 The compiler is `CC`, or `cc` (`gcc` on Windows). `islet` chooses the arguments, so a package cannot add flags or run a script. The library is built only for the machine you are on, not for another `--target`. On Windows with a compiler that does not export every function, mark yours `__declspec(dllexport)`.
