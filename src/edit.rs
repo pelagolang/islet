@@ -164,6 +164,33 @@ pub fn add_dep(src: &str, key: &str, spec: &Spec) -> Result<String, String> {
     Ok(join(&lines, crlf))
 }
 
+/// Change the version of `key` and nothing else about its entry (`key: 1.0.0`, or a mapping with `version:`).
+pub fn set_version(src: &str, key: &str, version: &str) -> Result<String, String> {
+    let (mut lines, crlf) = split(src);
+    let b = find_block(&lines).ok_or("there is no `dependencies:` section")?;
+    let n = b
+        .entries
+        .iter()
+        .position(|e| e.2 == key)
+        .ok_or_else(|| format!("`{key}` is not in `dependencies:`"))?;
+    let first = b.entries[n].0;
+    let stop = b.entries.get(n + 1).map_or(b.end, |e| e.0);
+    let v = yaml::string(version);
+    let at = (first..stop)
+        .find(|&i| i > first && lines[i].trim_start().starts_with("version:"))
+        .unwrap_or(first);
+    let line = &lines[at];
+    let comment = line
+        .find(" #")
+        .map_or("", |i| &line[line[..i].trim_end().len()..])
+        .to_string();
+    let colon = line
+        .find(": ")
+        .ok_or_else(|| format!("`{key}` has no version to change"))?;
+    lines[at] = format!("{}: {v}{comment}", &line[..colon]);
+    Ok(join(&lines, crlf))
+}
+
 /// Remove `key`; the whole `dependencies:` section goes when it would be left empty.
 pub fn remove_dep(src: &str, key: &str) -> Result<String, String> {
     let (mut lines, crlf) = split(src);

@@ -24,6 +24,6 @@ Each key has exactly one selected version per workspace, unless an `exception` i
 
 Resolution reads packages through an index. Today an index is a folder (`--index <dir>` or `ISLET_INDEX`) holding `<name>[/vN]/<version>/`, or a [registry](./registries.md) given with `--registry`.
 
-## Not built yet
+## Updating
 
-`islet update`, which will compare a package's public API between two versions with the compiler, is [planned](../status.md).
+`islet update` looks for a newer release of the same major and asks the compiler for the public interface of both (`pelago api`). If every declaration of the old release is still there unchanged, the requirement is raised. If not, the update is held back and the differences are shown; `--breaking` takes it anyway. The comparison is of declarations as text, so it can report a change that would not break you. In a workspace it raises the shared table of `monorepo.yaml`. Set `PELAGO` if `pelago` is not on `PATH`.
