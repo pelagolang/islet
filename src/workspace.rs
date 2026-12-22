@@ -159,7 +159,8 @@ impl Workspace {
             .map_err(|e| format!("cannot run pelago (set PELAGO to its path): {e}"))?;
         // Code that does not parse has no interface to compare: fall back to all of it.
         let h = if out.status.success() {
-            digest(&[String::from_utf8_lossy(&out.stdout).into_owned()])
+            // Line endings differ between checkouts on Windows; the interface does not.
+            digest(&[String::from_utf8_lossy(&store::canonical_bytes(out.stdout)).into_owned()])
         } else {
             self.source_hash(member)?
         };

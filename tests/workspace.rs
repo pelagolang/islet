@@ -165,6 +165,9 @@ fn affected_names_what_a_change_reaches() {
     }
     let affected = || islet(&base, &["affected", "ws", "--base", "HEAD"]).1;
     assert_eq!(affected(), "");
+    // A checkout with other line endings is no change.
+    write(&ws.join("libs/core/api.pel"), "one\r\n");
+    assert_eq!(affected(), "");
     write(&ws.join("libs/core/body.pel"), "two\n");
     assert_eq!(
         affected(),
