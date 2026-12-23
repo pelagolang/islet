@@ -430,10 +430,9 @@ impl HashSource for TileHashes<'_> {
 
 /// The `width` hashes in the bytes of a tile file.
 pub fn parse_tile(data: &[u8], width: u64) -> Result<Vec<Hash>, String> {
-    if data.len() as u64 != width * 32 {
+    if width.checked_mul(32) != Some(data.len() as u64) {
         return Err(format!(
-            "a tile of {width} hashes is {} bytes, not {}",
-            width * 32,
+            "a tile of {width} hashes cannot be {} bytes",
             data.len()
         ));
     }

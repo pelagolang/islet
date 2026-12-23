@@ -4,6 +4,8 @@ mod blake3;
 mod cbuild;
 mod edit;
 mod git;
+#[cfg(test)]
+mod hostile;
 mod install;
 mod keys;
 mod lock;

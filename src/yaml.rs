@@ -321,7 +321,14 @@ fn is_item(t: &str) -> bool {
     t == "-" || t.starts_with("- ")
 }
 
+/// The deepest indentation read. Every level of nesting takes at least one column, so this also bounds
+/// how deep the parser recurses: a hostile file cannot overflow the stack.
+const MAX_INDENT: usize = 128;
+
 fn block(ls: &mut Vec<Line<'_>>, i: &mut usize, indent: usize) -> R<Node> {
+    if indent > MAX_INDENT {
+        return Err(PErr::new(ls[*i].at, "nested too deeply"));
+    }
     if is_item(ls[*i].text) {
         sequence(ls, i, indent)
     } else {
