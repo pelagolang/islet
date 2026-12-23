@@ -406,7 +406,11 @@ fn place(root: &Path, member: &str, program: &[u8]) -> Result<PathBuf, String> {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).map_err(err)?;
     }
     if let Ok(libs) = fs::read_dir(root.join("deps").join("lib")) {
+        // A static library is already inside the program.
         for lib in libs.flatten() {
+            if lib.path().extension().is_some_and(|e| e == "a") {
+                continue;
+            }
             fs::copy(lib.path(), out.join(lib.file_name())).map_err(err)?;
         }
     }
