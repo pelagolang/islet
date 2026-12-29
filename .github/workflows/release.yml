@@ -30,6 +30,7 @@ jobs:
     with:
       version: ${{ needs.plan.outputs.version }}
       ref: ${{ github.sha }}
+      mac_fallback: ${{ github.ref_type == 'tag' }}
 
   publish:
     needs: build
