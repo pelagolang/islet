@@ -44,3 +44,39 @@ pub fn compare(old: &Path, new: &Path) -> Result<Difference, String> {
         added: b.difference(&a).count(),
     })
 }
+
+/// What `new` marks `@deprecated` that `old` did not, as `name since version: message`. Both lists come from
+/// `pelago api --deprecated <dir>`.
+pub fn deprecated(old: &Path, new: &Path) -> Result<Vec<String>, String> {
+    let list = |dir: &Path| -> Result<Vec<String>, String> {
+        let out = Command::new(pelago())
+            .args(["api", "--deprecated"])
+            .arg(dir)
+            .output()
+            .map_err(|e| format!("cannot run pelago (set PELAGO to its path): {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect())
+    };
+    let name = |line: &str| line.split('\t').next().unwrap_or("").to_string();
+    let before: BTreeSet<String> = list(old)?.iter().map(|l| name(l)).collect();
+    Ok(list(new)?
+        .iter()
+        .filter(|l| !before.contains(&name(l)))
+        .map(|l| {
+            let mut parts = l.splitn(3, '\t');
+            let mut shown = parts.next().unwrap_or("").to_string();
+            if let Some(v) = parts.next().filter(|v| !v.is_empty()) {
+                shown.push_str(&format!(" since {v}"));
+            }
+            if let Some(why) = parts.next().filter(|w| !w.is_empty()) {
+                shown.push_str(&format!(": {why}"));
+            }
+            shown
+        })
+        .collect())
+}

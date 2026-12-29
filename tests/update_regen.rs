@@ -40,7 +40,10 @@ fn islet(base: &Path, args: &[&str]) -> (bool, String) {
 fn update_takes_a_grown_interface_and_holds_a_changed_one() {
     let base = scratch("update");
     // The stand-in prints the package's `api` or `capabilities` file.
-    script(&base.join("pelago"), "cat \"$2/$1\"");
+    script(
+        &base.join("pelago"),
+        "if [ \"$2\" = --deprecated ]; then cat \"$3/deprecated\" 2>/dev/null; exit 0; fi; cat \"$2/$1\"",
+    );
     for (name, version, api) in [
         ("grows", "1.0.0", "a\n"),
         ("grows", "1.1.0", "a\nb\n"),
@@ -55,11 +58,18 @@ fn update_takes_a_grown_interface_and_holds_a_changed_one() {
             ""
         };
         write(&dir.join("capabilities"), reach);
+        if version == "1.1.0" {
+            write(&dir.join("deprecated"), "m.old\t1.1.0\tuse `new`\n");
+        }
     }
     let manifest = "format: 1\npackage:\n  name: app\n  version: 0.1.0\ndependencies:\n  breaks: 1.0.0\n  g:\n    package: grows\n    version: 1.0.0  # keep this comment\n";
     write(&base.join("app/islet.yaml"), manifest);
     let (ok, out) = islet(&base, &["update", "app", "--dry-run"]);
     assert!(ok && out.contains("held back"), "{out}");
+    assert!(
+        out.contains("now deprecated: m.old since 1.1.0: use `new`"),
+        "{out}"
+    );
     assert!(
         out.contains("new capability: files    (m.pel:3 uses std.fs)"),
         "{out}"
@@ -188,7 +198,10 @@ fn publish_search_and_audit_against_a_folder_registry() {
 #[test]
 fn capabilities_lists_each_installed_package_and_its_c_inputs() {
     let base = scratch("capabilities");
-    script(&base.join("pelago"), "cat \"$2/$1\"");
+    script(
+        &base.join("pelago"),
+        "if [ \"$2\" = --deprecated ]; then cat \"$3/deprecated\" 2>/dev/null; exit 0; fi; cat \"$2/$1\"",
+    );
     let dir = base.join("idx/web/1.0.0");
     write(
         &dir.join("islet.yaml"),
