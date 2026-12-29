@@ -1,6 +1,7 @@
 //! Islet, the package manager for Pelago. Stage 0: the store, the manifests, the lock and the resolver.
 
 mod blake3;
+mod capabilities;
 mod cbuild;
 mod edit;
 mod git;
@@ -42,6 +43,7 @@ usage:
   islet store link <hash> <dest>   link a stored tree at <dest> (symlink; junction on Windows)
   islet hash <dir>                 print a folder's hash without storing it
   islet check <file-or-dir>        check islet.yaml, monorepo.yaml and islet.lock, with line numbers
+  islet capabilities <dir>         what each installed package can reach (net, files, process, unsafe, C, ...)
   islet lock fmt <file>            rewrite an islet.lock in its canonical form
   islet lock <dir> [--index <dir>] [--check] [--require-signed]
                                    resolve a project or workspace and write its islet.lock, pinning each
@@ -752,6 +754,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ["update", dir, rest @ ..] => update_command(dir, rest),
+        ["capabilities", dir] => capabilities_command(dir),
         ["publish", package, "--registry", dir, rest @ ..] => {
             registry_command("publish", dir, &[&[*package], rest].concat())
         }
@@ -962,6 +965,14 @@ fn update_command(dir: &str, rest: &[&str]) -> Result<(), String> {
             diff.added,
             diff.gone.len()
         );
+        match (capabilities::of(&old_dir), capabilities::of(&new_dir)) {
+            (Ok(old), Ok(new)) => {
+                for line in capabilities::added(&old, &new) {
+                    println!("  {line}");
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => println!("  note: capabilities not compared: {e}"),
+        }
         src = edit::set_version(&src, &d.key, &best.to_string())?;
         changed += 1;
     }
@@ -974,6 +985,34 @@ fn update_command(dir: &str, rest: &[&str]) -> Result<(), String> {
         println!("updated {shown}; run `islet lock {dir}` next");
     }
     Ok(())
+}
+
+/// What each package in `<dir>/islet.lock` can reach, from the sources installed in `<dir>/deps`.
+fn capabilities_command(dir: &str) -> Result<(), String> {
+    let file = Path::new(dir).join("islet.lock");
+    let shown = file.display().to_string();
+    let src = std::fs::read_to_string(&file)
+        .map_err(|e| format!("{shown}: {e}; run `islet lock {dir}` first"))?;
+    let l = lock::parse_lock(&shown, &src).map_err(|d| d.to_string())?;
+    let mut missing = Vec::new();
+    for p in &l.packages {
+        let id = format!("{}@{}", p.name, p.version);
+        let at = Path::new(dir).join("deps").join(&id);
+        if !at.is_dir() {
+            missing.push(id);
+            continue;
+        }
+        let found = capabilities::of(&at)?;
+        println!("{} {}   {}", p.name, p.version, capabilities::line(&found));
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "not installed, so not checked: {} (run `islet install {dir}`, with `--target` for another system's)",
+            missing.join(", ")
+        ))
+    }
 }
 
 /// Is anything in `<dir>/islet.lock` withdrawn, signed by a revoked key, or not what the registry's log records?
