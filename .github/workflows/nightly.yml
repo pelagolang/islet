@@ -147,6 +147,7 @@ jobs:
         run: |
           sh tools/install/install.sh --channel nightly --dir "$RUNNER_TEMP/islet" --allow-unsigned
           "$RUNNER_TEMP/islet/islet" --version | grep -F "islet $VERSION "
+          "$RUNNER_TEMP/islet/islet" self update --version "$VERSION" | grep -F "signature ok"
       # Windows PowerShell 5.1 and PowerShell 7 differ, so both run the script.
       - name: install.ps1 (PowerShell 7)
         if: runner.os == 'Windows'
@@ -155,6 +156,9 @@ jobs:
           .\tools\install\install.ps1 -Channel nightly -Dir "$env:RUNNER_TEMP\islet7" -NoPath -AllowUnsigned
           $out = & "$env:RUNNER_TEMP\islet7\islet.exe" --version
           if (-not $out.StartsWith("islet $env:VERSION ")) { throw "wrong version: $out" }
+          # The running .exe is moved aside and replaced, which only Windows needs.
+          $said = & "$env:RUNNER_TEMP\islet7\islet.exe" self update --version $env:VERSION
+          if ($LASTEXITCODE -ne 0 -or -not ($said -match 'signature ok')) { throw "self update failed: $said" }
       - name: install.ps1 (Windows PowerShell 5.1)
         if: runner.os == 'Windows'
         shell: powershell

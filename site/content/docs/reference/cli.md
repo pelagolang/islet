@@ -5,6 +5,13 @@ description: Every islet command, grouped.
 
 `<dir>` is a project folder. `[vN]` is an optional major such as `/v2`. Anything not listed here is not built. See [What is built](../status.md) for what is planned.
 
+## Islet itself
+
+| Command | Effect |
+| --- | --- |
+| `islet --version` | The version, and the commit a release was built from. |
+| `islet self update [--channel <name>] [--version X.Y.Z] [--check] [--allow-unsigned]` | Replace this `islet` with the newest signed release of its channel. See [Install](../getting-started/install.md#update). |
+
 ## Dependencies
 
 | Command | Effect |
