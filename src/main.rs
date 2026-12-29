@@ -965,6 +965,14 @@ fn update_command(dir: &str, rest: &[&str]) -> Result<(), String> {
             diff.added,
             diff.gone.len()
         );
+        match update::deprecated(&old_dir, &new_dir) {
+            Ok(list) => {
+                for line in list {
+                    println!("  now deprecated: {line}");
+                }
+            }
+            Err(e) => println!("  note: deprecations not compared: {e}"),
+        }
         match (capabilities::of(&old_dir), capabilities::of(&new_dir)) {
             (Ok(old), Ok(new)) => {
                 for line in capabilities::added(&old, &new) {
