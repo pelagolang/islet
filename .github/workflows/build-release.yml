@@ -1,7 +1,8 @@
 # Builds the six release archives. Called by release.yml (tags and test runs) and nightly.yml.
 #
-# GitHub's Mac runners cost nothing here but sometimes none is free, and the job ends without having run. Only then
-# the same build runs on a Blacksmith Mac, which is paid by the minute. A failing build does not start it.
+# GitHub's Mac runners cost nothing here but sometimes none is free, and the job ends without having run. Only a tagged
+# release then runs the same build on a Blacksmith Mac, which is paid by the minute. A failing build does not start it,
+# and a nightly never does: it fails, and the next night tries again.
 name: build-release
 
 on:
@@ -15,6 +16,10 @@ on:
         description: "The commit to build"
         required: true
         type: string
+      mac_fallback:
+        description: "Use a paid Blacksmith Mac when GitHub has none (tagged releases only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,7 +55,7 @@ jobs:
 
   macos-x86-fallback:
     needs: macos-x86
-    if: ${{ !cancelled() && needs.macos-x86.outputs.started != 'true' }}
+    if: ${{ !cancelled() && inputs.mac_fallback && needs.macos-x86.outputs.started != 'true' }}
     uses: ./.github/workflows/build-target.yml
     with:
       version: ${{ inputs.version }}
@@ -70,7 +75,7 @@ jobs:
 
   macos-arm-fallback:
     needs: macos-arm
-    if: ${{ !cancelled() && needs.macos-arm.outputs.started != 'true' }}
+    if: ${{ !cancelled() && inputs.mac_fallback && needs.macos-arm.outputs.started != 'true' }}
     uses: ./.github/workflows/build-target.yml
     with:
       version: ${{ inputs.version }}
