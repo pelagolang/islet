@@ -21,6 +21,23 @@ The script also checks the Ed25519 signature when the build has one and OpenSSL 
 
 The archives are on [GitHub](https://github.com/pelagolang/islet/releases) too, for Linux, Windows and macOS on x86-64 and ARM64. The Windows binaries are not Authenticode-signed.
 
+## Update
+
+```sh
+islet self update
+```
+
+replaces the running `islet` with the newest release of its channel. It checks the SHA-256 sum and the Ed25519 signature (no OpenSSL needed), runs the new binary once, and only then swaps it in, so a failure leaves the old one in place. It needs `curl` and `tar`, which Windows, Linux and macOS ship or package.
+
+| Option | Effect |
+| --- | --- |
+| `--check` | Only say whether there is a newer release. |
+| `--channel stable\|beta\|rc\|nightly` | Change channel. The choice is remembered in `islet.channel`, beside the binary. |
+| `--version X.Y.Z` | Install exactly that release, older or newer. |
+| `--allow-unsigned` | Go on with the checksum alone if a release has no signature. |
+
+A build installed before `self update` existed has to be replaced once with the install script.
+
 ## Build from source
 
 Islet is a Rust program with two small dependencies (`ed25519-dalek` for signatures and `getrandom`), so you need a Rust toolchain.

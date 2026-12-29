@@ -11,7 +11,7 @@ The package manager for [Pelago](https://github.com/pelagolang/pelago). The comm
 
 Status: early, and usable from a folder. Built: the store, `islet.yaml` / `monorepo.yaml` / `islet.lock`, minimal version
 selection, `islet add`, `remove`, `lock`, `install`, `tree`,
-`update`, `regen`, `publish`, `audit` and `search`, Ed25519 signing with signer pins, and a registry with a
+`update`, `regen`, `publish`, `audit`, `search` and `self update`, Ed25519 signing with signer pins, and a registry with a
 transparency log, served from a folder or over HTTP. Not built: a public registry. The design, signing model and milestones are kept in a private planning repository.
 
 ## What it is

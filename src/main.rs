@@ -14,6 +14,7 @@ mod regen;
 mod registry;
 mod resolve;
 mod search;
+mod selfupdate;
 mod sign;
 mod store;
 #[allow(dead_code)] // a library until the local registry (S-4) uses it
@@ -31,6 +32,9 @@ const USAGE: &str = "islet 0.0.1, the package manager for Pelago
 
 usage:
   islet --version                  the version, and the commit a release was built from
+  islet self update [--channel stable|beta|rc|nightly] [--version X.Y.Z] [--check] [--allow-unsigned]
+                                   replace this islet with the newest signed release of its channel
+                                   (--check: only say whether there is one; needs curl and tar)
   islet store put <dir>            copy a folder into the store; prints its hash
   islet store path <hash>          print where a stored tree lives
   islet store info                 where the store is, how many trees, how many bytes
@@ -109,10 +113,16 @@ ISLET_KEY_BACKEND=file keeps new private keys in a file instead of the system ke
 The store is the folder named by ISLET_STORE if set; otherwise `.islet` at the drive root on Windows
 and `~/.islet` elsewhere.";
 
+/// The version this binary reports and `self update` compares against.
+const VERSION: &str = match option_env!("ISLET_BUILD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// What `islet --version` prints. Release builds set the variables; a local build reports the
 /// version in Cargo.toml.
 fn version_line() -> String {
-    let version = option_env!("ISLET_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let version = VERSION;
     match (
         option_env!("ISLET_BUILD_COMMIT"),
         option_env!("ISLET_BUILD_DATE"),
@@ -755,6 +765,7 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", lock::tree_text(&l));
             Ok(())
         }
+        ["self", "update", rest @ ..] => selfupdate::update(VERSION, rest),
         ["store", "put", dir] => {
             let h = open(".")?.put(Path::new(dir)).map_err(|e| e.to_string())?;
             println!("{h}");
