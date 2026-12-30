@@ -116,6 +116,23 @@ fn a_body_change_leaves_the_dependents_check_cached() {
 }
 
 #[test]
+fn a_change_in_a_hidden_folder_runs_the_tasks_again_but_not_in_a_tool_folder() {
+    let base = workspace("hidden");
+    let data = base.join("ws/libs/core/.library/data.txt");
+    write(&data, "one\n");
+    let run = || islet(&base, &["run", "check", "ws"]).1;
+    run();
+    write(&data, "two\n");
+    let out = run();
+    assert!(out.contains("check libs/core: ok (ran)"), "{out}");
+    // What an editor or a tool writes is not the member's source.
+    write(&base.join("ws/libs/core/.vscode/settings.json"), "{}\n");
+    let out = run();
+    assert!(out.matches("(cached)").count() == 2, "{out}");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn a_shared_cache_is_believed_only_when_a_trusted_key_signed_it() {
     let base = workspace("shared");
     let (ok, out) = command(&base, env!("CARGO_BIN_EXE_islet"), &["key", "gen"], &[]);
