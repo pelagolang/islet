@@ -67,6 +67,7 @@ jobs:
     with:
       version: ${{ needs.plan.outputs.version }}
       ref: ${{ needs.plan.outputs.sha }}
+      mac_fallback: true
 
   publish:
     needs: [plan, build]
