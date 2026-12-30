@@ -46,6 +46,8 @@ exception:
 | `check` | The member's own files change, or the public interface of a member it uses changes. |
 | `test`, `build` | The files of the member, or of any member it uses, change. |
 
+A member's files include those in hidden folders, since a program may embed them. The folders of version control, editors and Islet (`.git`, `.hg`, `.svn`, `.jj`, `.islet`, `.idea`, `.vscode`, `.zed`) do not count.
+
 Both also run again when the locked packages, the root `pelago.yaml`, the compiler or the system change. So changing only a function body does not check the dependents again.
 
 `islet affected <dir> --base <git revision>` prints `check <member>` and `test <member>` for what a change since that revision can affect.

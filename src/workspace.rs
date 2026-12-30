@@ -64,7 +64,13 @@ struct Workspace {
     api: BTreeMap<String, String>,
 }
 
-/// Every file of a member, except what is not its source: hidden folders, installed packages, links, and the
+/// Folders that version control, editors and Islet itself write into. Every other hidden folder counts: a
+/// program may embed files from one.
+const TOOL_FOLDERS: [&str; 8] = [
+    ".git", ".hg", ".svn", ".jj", ".islet", ".idea", ".vscode", ".zed",
+];
+
+/// Every file of a member, except what is not its source: tool folders, installed packages, links, and the
 /// folders of other members.
 fn files(dir: &Path, others: &[PathBuf], out: &mut Vec<PathBuf>) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{}: {e}", dir.display());
@@ -74,7 +80,7 @@ fn files(dir: &Path, others: &[PathBuf], out: &mut Vec<PathBuf>) -> Result<(), S
         let name = e.file_name().to_string_lossy().into_owned();
         if kind.is_dir() {
             let installed = name == "deps" && path.join("map.yaml").is_file();
-            if !(name.starts_with('.')
+            if !(TOOL_FOLDERS.contains(&name.as_str())
                 || name == "node_modules"
                 || installed
                 || others.contains(&path))
